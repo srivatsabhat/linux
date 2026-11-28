@@ -1009,13 +1009,11 @@ int common_cpu_up(unsigned int cpu, struct task_struct *idle)
 /*
  * NOTE - on most systems this is a PHYSICAL apic ID, but on multiquad
  * (ie clustered apic addressing mode), this is a LOGICAL apic ID.
- * Returns zero if startup was successfully sent, else error code from
- * ->wakeup_secondary_cpu.
+ * The controller prepares the entry before any sender can wake the CPU.
  */
-static int do_boot_cpu(u32 apicid, unsigned int cpu, struct task_struct *idle)
+static unsigned long prepare_boot_cpu(u32 apicid, unsigned int cpu, struct task_struct *idle)
 {
 	unsigned long start_ip = real_mode_header->trampoline_start;
-	int ret;
 
 #ifdef CONFIG_X86_64
 	/* If 64-bit wakeup method exists, use the 64-bit mode trampoline IP */
@@ -1042,20 +1040,21 @@ static int do_boot_cpu(u32 apicid, unsigned int cpu, struct task_struct *idle)
 	 * This grunge runs the startup process for
 	 * the targeted processor.
 	 */
-	if (x86_platform.legacy.warm_reset) {
-
-		pr_debug("Setting warm reset code and vector.\n");
-
+	if (x86_platform.legacy.warm_reset)
 		smpboot_setup_warm_reset_vector(start_ip);
-		/*
-		 * Be paranoid about clearing APIC errors.
-		*/
-		if (APIC_INTEGRATED(boot_cpu_apic_version)) {
-			apic_write(APIC_ESR, 0);
-			apic_read(APIC_ESR);
-		}
+	return start_ip;
+}
+
+static int send_boot_cpu(u32 apicid, unsigned int cpu, unsigned long start_ip)
+{
+	int ret;
+
+	if (x86_platform.legacy.warm_reset && APIC_INTEGRATED(boot_cpu_apic_version)) {
+		apic_write(APIC_ESR, 0);
+		apic_read(APIC_ESR);
 	}
 
+	/* Publish the prepared entry and stacks before sending the startup IPI. */
 	smp_mb();
 
 	/*
@@ -1078,7 +1077,8 @@ static int do_boot_cpu(u32 apicid, unsigned int cpu, struct task_struct *idle)
 	return ret;
 }
 
-int native_kick_ap(unsigned int cpu, struct task_struct *tidle)
+static int prepare_native_kick(unsigned int cpu, struct task_struct *tidle, u32 *id,
+			       unsigned long *entry)
 {
 	u32 apicid = apic->cpu_present_to_apicid(cpu);
 	int err;
@@ -1110,12 +1110,49 @@ int native_kick_ap(unsigned int cpu, struct task_struct *tidle)
 	if (err)
 		return err;
 
-	err = do_boot_cpu(apicid, cpu, tidle);
+	*id = apicid;
+	*entry = prepare_boot_cpu(apicid, cpu, tidle);
+	return 0;
+}
+
+int native_kick_ap(unsigned int cpu, struct task_struct *tidle)
+{
+	unsigned long entry;
+	u32 apicid;
+	int err;
+
+	err = prepare_native_kick(cpu, tidle, &apicid, &entry);
 	if (err)
-		pr_err("do_boot_cpu failed(%d) to wakeup CPU#%u\n", err, cpu);
+		return err;
+	err = send_boot_cpu(apicid, cpu, entry);
+	if (err)
+		pr_err("Failed to wake up CPU%u (%d)\n", cpu, err);
 
 	return err;
 }
+
+#ifdef CONFIG_X86_64
+bool __init x86_boot_has_parallel_senders(void)
+{
+	/* Do not run firmware mailboxes or unaudited APIC overrides concurrently. */
+	return smp_ops.kick_ap_alive == native_kick_ap &&
+	       (smpboot_control & STARTUP_READ_APICID) && APIC_INTEGRATED(boot_cpu_apic_version) &&
+	       apic->independent_init_sipi && !apic->wakeup_secondary_cpu &&
+	       !apic->wakeup_secondary_cpu_64 && !__x86_apic_override.icr_write &&
+	       !__x86_apic_override.read && !__x86_apic_override.write;
+}
+
+int __init x86_boot_prepare_kick(unsigned int cpu, struct task_struct *idle,
+				 struct x86_boot_kick *kick)
+{
+	return prepare_native_kick(cpu, idle, &kick->apicid, &kick->start_ip);
+}
+
+int __init x86_boot_send_kick(unsigned int cpu, const struct x86_boot_kick *kick)
+{
+	return send_boot_cpu(kick->apicid, cpu, kick->start_ip);
+}
+#endif
 
 int arch_cpuhp_kick_ap_alive(unsigned int cpu, struct task_struct *tidle)
 {

@@ -37,6 +37,7 @@
 #include <linux/random.h>
 #include <linux/cc_platform.h>
 #include <linux/parser.h>
+#include <linux/workqueue.h>
 
 #include <trace/events/power.h>
 #define CREATE_TRACE_POINTS
@@ -1639,14 +1640,11 @@ void cpuhp_online_idle(enum cpuhp_state state)
 	complete_ap_thread(st, true);
 }
 
-/* Requires cpu_add_remove_lock to be held */
-static int _cpu_up(unsigned int cpu, int tasks_frozen, enum cpuhp_state target)
+static int cpu_up_cpuslocked(unsigned int cpu, int tasks_frozen, enum cpuhp_state target)
 {
 	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
 	struct task_struct *idle;
 	int ret = 0;
-
-	cpus_write_lock();
 
 	if (!cpu_present(cpu)) {
 		ret = -EINVAL;
@@ -1700,6 +1698,16 @@ static int _cpu_up(unsigned int cpu, int tasks_frozen, enum cpuhp_state target)
 	target = min((int)target, CPUHP_BRINGUP_CPU);
 	ret = cpuhp_up_callbacks(cpu, st, target);
 out:
+	return ret;
+}
+
+/* Requires cpu_add_remove_lock to be held */
+static int _cpu_up(unsigned int cpu, int tasks_frozen, enum cpuhp_state target)
+{
+	int ret;
+
+	cpus_write_lock();
+	ret = cpu_up_cpuslocked(cpu, tasks_frozen, target);
 	cpus_write_unlock();
 	arch_smt_update();
 	return ret;
@@ -1845,6 +1853,357 @@ bool __weak arch_cpuhp_init_parallel_bringup(void)
 	return true;
 }
 
+#if defined(CONFIG_X86_64) && defined(CONFIG_HOTPLUG_CPU) && defined(CONFIG_HOTPLUG_CORE_SYNC_FULL)
+enum boot_ready_policy {
+	BOOT_SWEEPS, BOOT_READY_BP, BOOT_READY_FINISH, BOOT_READY_SEND,
+	BOOT_READY_LOCAL, BOOT_READY_HELP,
+};
+static enum boot_ready_policy boot_ready_policy __initdata;
+
+static int __init cpuhp_ready_setup(char *arg)
+{
+	if (arg && !strcmp(arg, "bp"))
+		boot_ready_policy = BOOT_READY_BP;
+	else if (arg && !strcmp(arg, "help"))
+		boot_ready_policy = BOOT_READY_HELP;
+	else if (arg && !strcmp(arg, "finish"))
+		boot_ready_policy = BOOT_READY_FINISH;
+	else if (arg && !strcmp(arg, "send"))
+		boot_ready_policy = BOOT_READY_SEND;
+	else if (arg && !strcmp(arg, "local"))
+		boot_ready_policy = BOOT_READY_LOCAL;
+	else
+		return -EINVAL;
+	return 0;
+}
+early_param("cpuhp.ready", cpuhp_ready_setup);
+
+struct boot_send {
+	struct work_struct work;
+	struct x86_boot_kick kick;
+	unsigned int cpu, owner;
+	int result;
+	u64 end;
+	bool queued, wrong_owner;
+};
+
+struct boot_ready {
+	struct boot_send *tx;
+	struct workqueue_struct *send_wq;
+	struct kthread_worker *worker;
+	struct kthread_work work;
+	struct completion done;
+	unsigned int owner, target, helped, failures;
+	bool busy, no_worker;
+};
+
+static int __init boot_ready_up(unsigned int cpu, enum cpuhp_state goal)
+{
+	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+	int ret = cpu_up(cpu, goal);
+
+	if (ret) {
+		/* Unlike the stock sweep, another controller may be in cpu_up(). */
+		cpu_maps_update_begin();
+		cpus_write_lock();
+		if (can_rollback_cpu(st))
+			WARN_ON(cpuhp_invoke_callback_range(false, cpu, st, CPUHP_OFFLINE));
+		cpus_write_unlock();
+		cpu_maps_update_done();
+		pr_warn("CPUHP ready: CPU%u to state %d failed (%d)\n", cpu, goal, ret);
+	}
+	return ret;
+}
+
+static void __init boot_ready_finish(struct kthread_work *work)
+{
+	struct boot_ready *ctx = container_of(work, struct boot_ready, work);
+
+	if (boot_ready_up(ctx->target, CPUHP_ONLINE))
+		ctx->failures++;
+	else
+		ctx->helped++;
+	complete(&ctx->done);
+}
+
+static bool __init boot_ready_delegate(struct boot_ready *ctx, unsigned int cpu)
+{
+	if (boot_ready_policy == BOOT_READY_BP || boot_ready_policy == BOOT_READY_SEND ||
+	    ctx->owner >= nr_cpu_ids ||
+	    ctx->no_worker || ctx->busy)
+		return false;
+	if (!ctx->worker) {
+		ctx->worker = kthread_run_worker_on_cpu(ctx->owner, 0, "cpuhp-ready/%u");
+		if (IS_ERR(ctx->worker)) {
+			pr_warn("CPUHP ready: helper on CPU%u unavailable (%ld); using BP\n",
+				ctx->owner, PTR_ERR(ctx->worker));
+			ctx->worker = NULL;
+			ctx->no_worker = true;
+			return false;
+		}
+	}
+	ctx->target = cpu;
+	if (WARN_ON_ONCE(!kthread_queue_work(ctx->worker, &ctx->work)))
+		return false;
+	ctx->busy = true;
+	return true;
+}
+
+static void __init boot_native_send(struct work_struct *work)
+{
+	struct boot_send *tx = container_of(work, struct boot_send, work);
+
+	migrate_disable();
+	tx->wrong_owner = raw_smp_processor_id() != tx->owner;
+	if (!tx->wrong_owner) {
+		trace_cpuhp_ready_send(tx->cpu, true, 0);
+		tx->result = x86_boot_send_kick(tx->cpu, &tx->kick);
+		tx->end = ktime_get_ns();
+		trace_cpuhp_ready_send(tx->cpu, false, tx->result);
+	}
+	migrate_enable();
+}
+
+/* Return with no ticket in flight and no provisional KICK visible to CPUHP. */
+static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *launches,
+				     struct cpumask *pending, struct cpumask *retry,
+				     struct cpumask *senders, u64 *last_send)
+{
+	static struct cpumask owners __initdata, batch __initdata;
+	unsigned int bp = get_boot_cpu_id(), cpu, n, owner;
+	struct boot_send *tx;
+
+	cpu_maps_update_begin();
+	cpus_write_lock();
+	cpumask_and(&owners, cpu_online_mask, cpu_active_mask);
+	for_each_cpu(cpu, &owners)
+		if (cpu != bp && per_cpu(cpuhp_state, cpu).state != CPUHP_ONLINE)
+			cpumask_clear_cpu(cpu, &owners);
+	/* Send from APs first; the BP can send while their work is in flight. */
+	owner = cpumask_next_wrap(bp, &owners);
+	n = max(4U, cpumask_weight(&owners));
+	cpumask_clear(&batch);
+	while (n-- && !cpumask_empty(launches)) {
+		struct cpuhp_cpu_state *st;
+		int ret;
+
+		cpu = cpumask_first(launches);
+		cpumask_clear_cpu(cpu, launches);
+		st = per_cpu_ptr(&cpuhp_state, cpu);
+		tx = &ctx->tx[cpu];
+		if (cpu_hotplug_disabled || !cpu_present(cpu) || !cpu_bootable(cpu) ||
+		    st->state != CPUHP_OFFLINE || st->fail != CPUHP_INVALID) {
+			cpumask_set_cpu(cpu, retry);
+			continue;
+		}
+		ret = cpu_up_cpuslocked(cpu, 0, CPUHP_BP_KICK_AP - 1);
+		if (!ret && !cpuhp_can_boot_ap(cpu))
+			ret = -EAGAIN;
+		if (!ret)
+			ret = x86_boot_prepare_kick(cpu, idle_thread_get(cpu), &tx->kick);
+		if (ret) {
+			pr_warn("CPUHP ready: CPU%u prepare failed (%d); no IPI\n", cpu, ret);
+			cpuhp_set_state(cpu, st, CPUHP_OFFLINE);
+			WARN_ON(cpuhp_invoke_callback_range(false, cpu, st, CPUHP_OFFLINE));
+			cpumask_set_cpu(cpu, retry);
+			continue;
+		}
+		cpuhp_set_state(cpu, st, CPUHP_BP_KICK_AP);
+		tx->cpu = cpu;
+		tx->owner = boot_ready_policy == BOOT_READY_LOCAL ? bp : owner;
+		owner = cpumask_next_wrap(owner, &owners);
+		cpumask_set_cpu(cpu, &batch);
+		if (tx->owner == bp) {
+			boot_native_send(&tx->work);
+		} else {
+			INIT_WORK(&tx->work, boot_native_send);
+			if (WARN_ON_ONCE(!queue_work_on(tx->owner, ctx->send_wq, &tx->work)))
+				panic("CPUHP ready: duplicate send for CPU%u", cpu);
+			tx->queued = true;
+		}
+	}
+	for_each_cpu(cpu, &batch) {
+		tx = &ctx->tx[cpu];
+		if (tx->queued)
+			flush_work(&tx->work);
+		if (tx->wrong_owner) {
+			/* The worker did not touch the APIC. This is not a second IPI. */
+			pr_warn_once("CPUHP ready: sender affinity unavailable; using BP\n");
+			tx->owner = bp;
+			boot_native_send(&tx->work);
+		}
+		if (tx->result || tx->wrong_owner)
+			panic("CPUHP ready: CPU%u send unconfirmed (%d); no retry",
+			      cpu, tx->result);
+		*last_send = max(*last_send, tx->end);
+		cpumask_set_cpu(tx->owner, senders);
+		per_cpu(cpuhp_state, cpu).state = CPUHP_BP_KICK_AP;
+		cpumask_set_cpu(cpu, pending);
+	}
+	cpus_write_unlock();
+	arch_smt_update();
+	cpu_maps_update_done();
+}
+
+static bool __init boot_ready_mask(struct boot_ready *ctx, const struct cpumask *mask,
+				   unsigned int budget)
+{
+	static struct cpumask launches __initdata, pending __initdata, retry __initdata;
+	static struct cpumask senders __initdata;
+	unsigned int cpu, i, nr, early = 0, slow = 0, failed = 0, helped = ctx->helped;
+	unsigned int helper_errors = ctx->failures;
+	unsigned long grace = jiffies;
+	u64 start = ktime_get_ns(), last_send = start;
+	unsigned int remote = 0;
+
+	cpumask_clear(&launches);
+	cpumask_clear(&pending);
+	cpumask_clear(&retry);
+	cpumask_clear(&senders);
+	for_each_cpu(cpu, mask) {
+		if (!budget)
+			break;
+		budget--;
+		if (!cpu_online(cpu))
+			cpumask_set_cpu(cpu, &launches);
+	}
+	nr = cpumask_weight(&launches);
+	if (ctx->tx) {
+		for_each_cpu(cpu, &launches) {
+			if (!cpu_possible(cpu) || try_online_node(cpu_to_node(cpu))) {
+				cpumask_clear_cpu(cpu, &launches);
+				cpumask_set_cpu(cpu, &retry);
+			}
+		}
+	}
+	while (!cpumask_empty(&launches) || !cpumask_empty(&pending)) {
+		if (ctx->tx && !cpumask_empty(&launches)) {
+			boot_ready_launch(ctx, &launches, &pending, &retry, &senders, &last_send);
+			grace = jiffies + msecs_to_jiffies(2);
+		}
+		for (i = 0; !ctx->tx && i < 4 && !cpumask_empty(&launches); i++) {
+			cpu = cpumask_first(&launches);
+			cpumask_clear_cpu(cpu, &launches);
+			if (boot_ready_up(cpu, CPUHP_BP_KICK_AP))
+				cpumask_set_cpu(cpu, &retry);
+			else
+				cpumask_set_cpu(cpu, &pending);
+			grace = jiffies + msecs_to_jiffies(2);
+		}
+		for (i = 0; i < 4 && !cpumask_empty(&pending); i++) {
+			bool alive;
+
+			if (ctx->busy && try_wait_for_completion(&ctx->done))
+				ctx->busy = false;
+			for_each_cpu(cpu, &pending)
+				if (atomic_read(&per_cpu(cpuhp_state, cpu).ap_sync_state) ==
+				    SYNC_STATE_ALIVE)
+					break;
+			alive = cpu < nr_cpu_ids;
+			if (!alive) {
+				if (!cpumask_empty(&launches))
+					break;
+				if (time_before(jiffies, grace)) {
+					usleep_range(50, 100);
+					break;
+				}
+				/* Keep the stock bounded ALIVE wait and kick cleanup. */
+				cpu = cpumask_first(&pending);
+				slow++;
+			}
+			cpumask_clear_cpu(cpu, &pending);
+			early += !cpumask_empty(&launches);
+			if (alive && (!cpumask_empty(&launches) || !cpumask_empty(&pending)) &&
+			    boot_ready_delegate(ctx, cpu))
+				continue;
+			if (boot_ready_up(cpu, CPUHP_ONLINE))
+				failed++;
+			else if (ctx->owner >= nr_cpu_ids && cpu_active(cpu))
+				ctx->owner = cpu;
+		}
+	}
+	if (ctx->busy) {
+		wait_for_completion(&ctx->done);
+		ctx->busy = false;
+	}
+	/* The normal second sweep retries targets which failed the kick step. */
+	for_each_cpu(cpu, &retry)
+		if (boot_ready_up(cpu, CPUHP_ONLINE))
+			failed++;
+	if (nr)
+		pr_info("CPUHP ready: %s targets=%u before_last_kick=%u helper_finishes=%u slow=%u failures=%u\n",
+			boot_ready_policy == BOOT_READY_BP ? "bp" : "ready", nr, early,
+			ctx->helped - helped, slow, failed + ctx->failures - helper_errors);
+	if (ctx->tx && nr) {
+		for_each_cpu(cpu, mask)
+			if (ctx->tx[cpu].end && ctx->tx[cpu].owner != get_boot_cpu_id())
+				remote++;
+		pr_info("CPUHP ready: native targets=%u senders=%u remote_kicks=%u last_send_ns=%llu phase_ns=%llu\n",
+			nr, cpumask_weight(&senders), remote, last_send - start,
+			ktime_get_ns() - start);
+	}
+	return !failed && ctx->failures == helper_errors;
+}
+
+static bool __init cpuhp_ready_boot(unsigned int max_cpus)
+{
+	struct boot_ready ctx = { .owner = nr_cpu_ids };
+	static struct cpumask mask __initdata;
+
+	if (!boot_ready_policy)
+		return false;
+	if (!cpumask_equal(current->cpus_ptr, cpumask_of(get_boot_cpu_id()))) {
+		pr_info("CPUHP ready: coordinator not pinned; using stock bring-up\n");
+		return false;
+	}
+#ifdef CONFIG_HOTPLUG_SMT
+	if (cpu_smt_control != CPU_SMT_ENABLED && cpu_smt_control != CPU_SMT_NOT_SUPPORTED) {
+		pr_info("CPUHP ready: restricted SMT policy; using stock bring-up\n");
+		return false;
+	}
+#endif
+	if (boot_ready_policy >= BOOT_READY_SEND) {
+		if (!x86_boot_has_parallel_senders()) {
+			pr_info("CPUHP ready: unsupported native kick transport; using stock bring-up\n");
+			return false;
+		}
+		ctx.tx = kcalloc(nr_cpu_ids, sizeof(*ctx.tx), GFP_KERNEL);
+		if (!ctx.tx)
+			return false;
+		/* Do not wait on unrelated system work while holding the hotplug writer. */
+		ctx.send_wq = alloc_workqueue("cpuhp_send", WQ_PERCPU, 1);
+		if (!ctx.send_wq) {
+			kfree(ctx.tx);
+			return false;
+		}
+	}
+	init_completion(&ctx.done);
+	kthread_init_work(&ctx.work, boot_ready_finish);
+	if (cpuhp_smt_aware()) {
+		cpumask_and(&mask, cpu_present_mask, cpuhp_get_primary_thread_mask());
+		if (!boot_ready_mask(&ctx, &mask, max_cpus)) {
+			pr_err("CPUHP ready: incomplete primary mask; not kicking SMT siblings\n");
+			goto done;
+		}
+		if (num_online_cpus() < max_cpus) {
+			cpumask_andnot(&mask, cpu_present_mask, cpuhp_get_primary_thread_mask());
+			boot_ready_mask(&ctx, &mask, max_cpus - num_online_cpus());
+		}
+	} else {
+		boot_ready_mask(&ctx, cpu_present_mask, max_cpus);
+	}
+done:
+	if (ctx.worker)
+		kthread_destroy_worker(ctx.worker);
+	if (ctx.send_wq)
+		destroy_workqueue(ctx.send_wq);
+	kfree(ctx.tx);
+	return true;
+}
+#else
+static inline bool cpuhp_ready_boot(unsigned int max_cpus) { return false; }
+#endif
+
 /*
  * On architectures which have enabled parallel bringup this invokes all BP
  * prepare states for each of the to be onlined APs first. The last state
@@ -1863,6 +2222,8 @@ static bool __init cpuhp_bringup_cpus_parallel(unsigned int ncpus)
 		__cpuhp_parallel_bringup = arch_cpuhp_init_parallel_bringup();
 	if (!__cpuhp_parallel_bringup)
 		return false;
+	if (cpuhp_ready_boot(ncpus))
+		return true;
 
 	if (cpuhp_smt_aware()) {
 		const struct cpumask *pmask = cpuhp_get_primary_thread_mask();

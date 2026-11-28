@@ -227,6 +227,7 @@ static int x2apic_cluster_probe(void)
 static struct apic apic_x2apic_cluster __ro_after_init = {
 
 	.name				= "cluster x2apic",
+	.independent_init_sipi		= true,
 	.probe				= x2apic_cluster_probe,
 	.acpi_madt_oem_check		= x2apic_acpi_madt_oem_check,
 

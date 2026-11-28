@@ -124,6 +124,7 @@ u32 x2apic_get_apic_id(u32 id)
 static struct apic apic_x2apic_phys __ro_after_init = {
 
 	.name				= "physical x2apic",
+	.independent_init_sipi		= true,
 	.probe				= x2apic_phys_probe,
 	.acpi_madt_oem_check		= x2apic_acpi_madt_oem_check,
 

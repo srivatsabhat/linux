@@ -89,6 +89,22 @@ TRACE_EVENT(cpuhp_exit,
 		  __entry->cpu, __entry->state, __entry->idx,  __entry->ret)
 );
 
+TRACE_EVENT(cpuhp_ready_send,
+	TP_PROTO(unsigned int cpu, bool begin, int result),
+	TP_ARGS(cpu, begin, result),
+	TP_STRUCT__entry(
+		__field(unsigned int, cpu)
+		__field(bool, begin)
+		__field(int, result)
+	),
+	TP_fast_assign(
+		__entry->cpu = cpu;
+		__entry->begin = begin;
+		__entry->result = result;
+	),
+	TP_printk("target=%u begin=%u result=%d", __entry->cpu, __entry->begin, __entry->result)
+);
+
 #endif
 
 /* This part must be outside protection */

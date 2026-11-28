@@ -1040,6 +1040,22 @@ Kernel parameters
 			Default is enabled if CONFIG_HOTPLUG_PARALLEL=y. Otherwise
 			the parameter has no effect.
 
+	cpuhp.ready=	[X86-64,EARLY] Experimental boot-only split startup.
+			bp: after short kick bursts, finish already-ALIVE CPUs.
+			help: prepare native launch tickets under the BP's hotplug
+			writer, overlap INIT/SIPI delivery from fully ONLINE
+			CPUs, and delegate ready targets for startup release and
+			online completion. Retains the sparse IRQ mutex, both
+			check-ins, and the primary-before-sibling requirement.
+			local: identical tickets but only the BP sends.
+			send: distributed kicks but only the BP finishes.
+			finish: original kick path with an ONLINE finish helper.
+			Unsupported transports use stock bring-up for native
+			ticket modes. A failed send with ambiguous delivery stops
+			the experimental boot rather than retrying it.
+			Default: stock sweeps. No effect on runtime hotplug or
+			with cpuhp.parallel=0.
+
 	crash_kexec_post_notifiers
 			Only jump to kdump kernel after running the panic
 			notifiers and dumping kmsg. This option increases

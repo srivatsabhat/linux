@@ -32,6 +32,7 @@ static int physflat_acpi_madt_oem_check(char *oem_id, char *oem_table_id)
 static struct apic apic_physflat __ro_after_init = {
 
 	.name				= "physical flat",
+	.independent_init_sipi		= true,
 	.probe				= physflat_probe,
 	.acpi_madt_oem_check		= physflat_acpi_madt_oem_check,
 

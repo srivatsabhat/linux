@@ -107,6 +107,16 @@ void native_smp_prepare_cpus(unsigned int max_cpus);
 void native_smp_cpus_done(unsigned int max_cpus);
 int common_cpu_up(unsigned int cpunum, struct task_struct *tidle);
 int native_kick_ap(unsigned int cpu, struct task_struct *tidle);
+#ifdef CONFIG_X86_64
+struct x86_boot_kick {
+	u32 apicid;
+	unsigned long start_ip;
+};
+
+bool x86_boot_has_parallel_senders(void);
+int x86_boot_prepare_kick(unsigned int cpu, struct task_struct *idle, struct x86_boot_kick *kick);
+int x86_boot_send_kick(unsigned int cpu, const struct x86_boot_kick *kick);
+#endif
 int native_cpu_disable(void);
 void __noreturn hlt_play_dead(void);
 void __noreturn native_play_dead(void);
