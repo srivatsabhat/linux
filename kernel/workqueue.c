@@ -57,6 +57,7 @@
 #include <linux/delay.h>
 #include <linux/irq_work.h>
 
+#include "boot-prep.h"
 #include "workqueue_internal.h"
 
 enum worker_pool_flags {
@@ -2870,6 +2871,68 @@ static int format_worker_id(char *buf, size_t size, struct worker *worker,
 	}
 }
 
+/* The new task must not be woken until the worker has been attached. */
+static struct worker *alloc_pool_worker(struct worker_pool *pool, int id, bool quiet)
+{
+	struct worker *worker;
+
+	worker = alloc_worker(pool->node);
+	if (!worker) {
+		if (!quiet)
+			pr_err_once("workqueue: Failed to allocate a worker\n");
+		return NULL;
+	}
+
+	worker->id = id;
+
+	if (!(READ_ONCE(pool->flags) & POOL_BH)) {
+		char id_buf[WORKER_ID_LEN];
+
+		format_worker_id(id_buf, sizeof(id_buf), worker, pool);
+		worker->task = kthread_create_on_node(worker_thread, worker,
+						      pool->node, "%s", id_buf);
+		if (IS_ERR(worker->task)) {
+			if (!quiet && PTR_ERR(worker->task) == -EINTR) {
+				pr_err("workqueue: Interrupted when creating a worker thread \"%s\"\n",
+				       id_buf);
+			} else if (!quiet) {
+				pr_err_once("workqueue: Failed to create a worker thread: %pe",
+					    worker->task);
+			}
+			kfree(worker);
+			return NULL;
+		}
+	}
+	return worker;
+}
+
+static void attach_and_start_worker(struct worker_pool *pool, struct worker *worker)
+{
+	if (worker->task) {
+		set_user_nice(worker->task, pool->attrs->nice);
+		kthread_bind_mask(worker->task, pool_allowed_cpus(pool));
+	}
+
+	/* successful, attach the worker to the pool */
+	worker_attach_to_pool(worker, pool);
+
+	/* start the newly created worker */
+	raw_spin_lock_irq(&pool->lock);
+
+	worker->pool->nr_workers++;
+	worker_enter_idle(worker);
+
+	/*
+	 * @worker is waiting on a completion in kthread() and will trigger hung
+	 * check if not woken up soon. As kick_pool() is noop if @pool is empty,
+	 * wake it up explicitly.
+	 */
+	if (worker->task)
+		wake_up_process(worker->task);
+
+	raw_spin_unlock_irq(&pool->lock);
+}
+
 /**
  * create_worker - create a new workqueue worker
  * @pool: pool the new worker will belong to
@@ -2895,60 +2958,12 @@ static struct worker *create_worker(struct worker_pool *pool)
 		return NULL;
 	}
 
-	worker = alloc_worker(pool->node);
-	if (!worker) {
-		pr_err_once("workqueue: Failed to allocate a worker\n");
-		goto fail;
-	}
-
-	worker->id = id;
-
-	if (!(pool->flags & POOL_BH)) {
-		char id_buf[WORKER_ID_LEN];
-
-		format_worker_id(id_buf, sizeof(id_buf), worker, pool);
-		worker->task = kthread_create_on_node(worker_thread, worker,
-						      pool->node, "%s", id_buf);
-		if (IS_ERR(worker->task)) {
-			if (PTR_ERR(worker->task) == -EINTR) {
-				pr_err("workqueue: Interrupted when creating a worker thread \"%s\"\n",
-				       id_buf);
-			} else {
-				pr_err_once("workqueue: Failed to create a worker thread: %pe",
-					    worker->task);
-			}
-			goto fail;
-		}
-
-		set_user_nice(worker->task, pool->attrs->nice);
-		kthread_bind_mask(worker->task, pool_allowed_cpus(pool));
-	}
-
-	/* successful, attach the worker to the pool */
-	worker_attach_to_pool(worker, pool);
-
-	/* start the newly created worker */
-	raw_spin_lock_irq(&pool->lock);
-
-	worker->pool->nr_workers++;
-	worker_enter_idle(worker);
-
-	/*
-	 * @worker is waiting on a completion in kthread() and will trigger hung
-	 * check if not woken up soon. As kick_pool() is noop if @pool is empty,
-	 * wake it up explicitly.
-	 */
-	if (worker->task)
-		wake_up_process(worker->task);
-
-	raw_spin_unlock_irq(&pool->lock);
-
+	worker = alloc_pool_worker(pool, id, false);
+	if (worker)
+		attach_and_start_worker(pool, worker);
+	else
+		ida_free(&pool->worker_ida, id);
 	return worker;
-
-fail:
-	ida_free(&pool->worker_ida, id);
-	kfree(worker);
-	return NULL;
 }
 
 static void detach_dying_workers(struct list_head *cull_list)
@@ -6942,12 +6957,84 @@ static void restore_unbound_workers_cpumask(struct worker_pool *pool, int cpu)
 		WARN_ON_ONCE(set_cpus_allowed_ptr(worker->task, &cpumask) < 0);
 }
 
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+static bool __init wq_boot_needs_first_worker(struct worker_pool *pool)
+{
+	guard(raw_spinlock_irq)(&pool->lock);
+
+	return (pool->flags & POOL_DISASSOCIATED) && !(pool->flags & POOL_MANAGER_ACTIVE) &&
+		!pool->nr_workers && list_empty(&pool->worklist);
+}
+
+void __init wq_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a)
+{
+	struct worker_pool *pool;
+
+	if (!wq_online || wq_topo_initialized || cpu_online(cpu))
+		return;
+
+	/* Only the permanent, threaded pools for this offline CPU. */
+	for_each_cpu_worker_pool(pool, cpu) {
+		struct worker *worker;
+
+		if (!wq_boot_needs_first_worker(pool) || ida_exists(&pool->worker_ida, 0))
+			continue;
+		/*
+		 * Name the first worker, but don't reserve its ID or touch
+		 * the pool. PREPARE will check that ID 0 is still available.
+		 */
+		worker = alloc_pool_worker(pool, 0, true);
+		if (!worker)
+			continue;
+		worker->pool = pool;	/* private lookup key, not attached */
+		list_add_tail(&worker->node, &a->workers);
+		a->nworkers++;
+	}
+}
+
+void __init wq_discard_prefetch(struct boot_prep_assets *a)
+{
+	struct worker *worker, *next;
+
+	list_for_each_entry_safe(worker, next, &a->workers, node) {
+		list_del(&worker->node);
+		/*
+		 * Stop before first wakeup: worker_thread() must never see
+		 * this unattached worker. Bind only the dying task so it
+		 * doesn't register for default kthread affinity on wakeup.
+		 */
+		kthread_bind(worker->task, raw_smp_processor_id());
+		kthread_stop(worker->task);
+		kfree(worker);
+	}
+}
+#endif
+
+static bool wq_start_prefetched_worker(struct boot_prep_assets *a, struct worker_pool *pool)
+{
+	struct worker *worker;
+
+	list_for_each_entry(worker, &a->workers, node) {
+		if (worker->pool != pool)
+			continue;
+		if (ida_alloc_max(&pool->worker_ida, 0, GFP_KERNEL) < 0)
+			break;
+		list_del_init(&worker->node);
+		attach_and_start_worker(pool, worker);
+		return true;
+	}
+	return false;
+}
+
 int workqueue_prepare_cpu(unsigned int cpu)
 {
+	struct boot_prep_assets *a = cpuhp_boot_assets(cpu);
 	struct worker_pool *pool;
 
 	for_each_cpu_worker_pool(pool, cpu) {
 		if (pool->nr_workers)
+			continue;
+		if (a && wq_start_prefetched_worker(a, pool))
 			continue;
 		if (!create_worker(pool))
 			return -ENOMEM;

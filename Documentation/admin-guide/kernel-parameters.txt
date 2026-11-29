@@ -1050,6 +1050,13 @@ Kernel parameters
 			local: identical tickets but only the BP sends.
 			send: distributed kicks but only the BP finishes.
 			finish: original kick path with an ONLINE finish helper.
+			roll: recheck for ready CPUs after at most four kicks
+			regardless of the number of eligible senders.
+			stage: roll plus helpers staging private pre-kick
+			allocations. CPUHP callbacks publish in normal order.
+			prep: combined stage plus targeted early workqueue
+			pool iteration. The actual checks for ALIVE, ONLINE_IDLE,
+			IRQ publication and SMT admission remain unchanged.
 			Unsupported transports use stock bring-up for native
 			ticket modes. A failed send with ambiguous delivery stops
 			the experimental boot rather than retrying it.

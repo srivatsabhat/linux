@@ -1,0 +1,35 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef _KERNEL_BOOT_PREP_H
+#define _KERNEL_BOOT_PREP_H
+
+#include <linux/init.h>
+#include <linux/list.h>
+
+struct boot_prep_assets {
+	struct list_head threads;
+	struct list_head buffers;
+	struct list_head workers;
+	void __percpu *csd;
+	unsigned int nthreads, nbuffers, nworkers, ncsd;
+};
+
+#if defined(CONFIG_HOTPLUG_PARALLEL) && defined(CONFIG_X86_64) && \
+	defined(CONFIG_HOTPLUG_CPU) && defined(CONFIG_HOTPLUG_CORE_SYNC_FULL)
+#define HAVE_CPUHP_BOOT_PREFETCH
+struct boot_prep_assets *cpuhp_boot_assets(unsigned int cpu);
+void __init smpboot_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a);
+void __init smpboot_discard_prefetch(struct boot_prep_assets *a);
+void __init wq_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a);
+void __init wq_discard_prefetch(struct boot_prep_assets *a);
+void __init smpcfd_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a);
+void __init smpcfd_discard_prefetch(struct boot_prep_assets *a);
+#ifdef CONFIG_RING_BUFFER
+unsigned long __init trace_rb_prefetch_pages(struct hlist_node *node);
+void __init trace_rb_prefetch_cpu(unsigned int cpu, struct hlist_node *node, unsigned long pages,
+				 struct boot_prep_assets *a);
+void __init trace_rb_discard_prefetch(struct boot_prep_assets *a);
+#endif
+#else
+static inline struct boot_prep_assets *cpuhp_boot_assets(unsigned int cpu) { return NULL; }
+#endif
+#endif

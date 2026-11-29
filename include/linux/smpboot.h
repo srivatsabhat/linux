@@ -28,10 +28,9 @@ struct smpboot_thread_data;
  *			unparked (cpu online)
  * @selfparking:	Thread is not parked by the park function.
  * @thread_comm:	The base name of the thread
- * @cpumask:		Optional mask of CPUs on which to create threads. Must remain
- *			valid and unchanged until the descriptor is unregistered.
- *			Registration defaults NULL to cpu_possible_mask. Descriptors
- *			sharing @store must have disjoint masks.
+ * @cpumask:		Optional CPU mask, valid and unchanged until unregister.
+ *			Defaults to cpu_possible_mask. Descriptors sharing
+ *			@store must use disjoint masks.
  */
 struct smp_hotplug_thread {
 	struct task_struct		* __percpu *store;

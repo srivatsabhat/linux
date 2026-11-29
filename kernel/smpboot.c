@@ -16,6 +16,7 @@
 #include <linux/kthread.h>
 #include <linux/smpboot.h>
 
+#include "boot-prep.h"
 #include "smpboot.h"
 
 #ifdef CONFIG_GENERIC_SMP_IDLE_THREAD
@@ -162,21 +163,32 @@ static int smpboot_thread_fn(void *data)
 	}
 }
 
-static int
-__smpboot_create_thread(struct smp_hotplug_thread *ht, unsigned int cpu)
+static void smpboot_stop_unpublished(struct task_struct *tsk)
 {
-	struct task_struct *tsk = *per_cpu_ptr(ht->store, cpu);
+	struct smpboot_thread_data *td = kthread_data(tsk);
+
+	/* No need to rebind to the offline target just to exit. */
+	kthread_set_per_cpu(tsk, -1);
+	/*
+	 * After parking, kthread() has passed its initial stop test.
+	 * Unparking it for stop enters smpboot_thread_fn(), which frees td
+	 * without calling ->cleanup. Only a stop before that test skips
+	 * threadfn altogether and leaves td for us.
+	 */
+	if (kthread_stop_put(tsk) == -EINTR)
+		kfree(td);
+}
+
+static struct task_struct *
+smpboot_alloc_thread(struct smp_hotplug_thread *ht, unsigned int cpu)
+{
 	struct smpboot_thread_data *td;
-
-	if (!cpumask_test_cpu(cpu, ht->cpumask))
-		return 0;
-
-	if (tsk)
-		return 0;
+	struct task_struct *tsk;
+	int ret;
 
 	td = kzalloc_node(sizeof(*td), GFP_KERNEL, cpu_to_node(cpu));
 	if (!td)
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
 	td->cpu = cpu;
 	td->ht = ht;
 
@@ -184,15 +196,109 @@ __smpboot_create_thread(struct smp_hotplug_thread *ht, unsigned int cpu)
 				    ht->thread_comm);
 	if (IS_ERR(tsk)) {
 		kfree(td);
-		return PTR_ERR(tsk);
+		return tsk;
 	}
 	kthread_set_per_cpu(tsk, cpu);
 	/*
 	 * Park the thread so that it could start right on the CPU
 	 * when it is available.
 	 */
-	kthread_park(tsk);
 	get_task_struct(tsk);
+	ret = kthread_park(tsk);
+	if (ret) {
+		smpboot_stop_unpublished(tsk);
+		return ERR_PTR(ret);
+	}
+	return tsk;
+}
+
+struct smpboot_prefetch {
+	struct list_head		list;
+	struct smp_hotplug_thread	*ht;
+	struct task_struct		*tsk;
+};
+
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+void __init smpboot_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a)
+{
+	struct smpboot_prefetch *p, *next;
+	struct smp_hotplug_thread *ht;
+	LIST_HEAD(todo);
+
+	/*
+	 * Snapshot the missing registrations, not the tasks. The BP's CPU
+	 * writer pins each ht (unregistration takes cpus_read_lock()) and
+	 * excludes other publishers for this CPU. Don't serialize kthread
+	 * creation for different CPUs on smpboot_threads_lock.
+	 */
+	scoped_guard(mutex, &smpboot_threads_lock) {
+		list_for_each_entry(ht, &hotplug_threads, list) {
+			if (!cpumask_test_cpu(cpu, ht->cpumask) || *per_cpu_ptr(ht->store, cpu))
+				continue;
+			p = kmalloc_node(sizeof(*p), GFP_NOWAIT, cpu_to_node(cpu));
+			if (!p)
+				break;
+			p->ht = ht;
+			list_add_tail(&p->list, &todo);
+		}
+	}
+
+	list_for_each_entry_safe(p, next, &todo, list) {
+		p->tsk = smpboot_alloc_thread(p->ht, cpu);
+		if (IS_ERR(p->tsk)) {
+			list_del(&p->list);
+			kfree(p);
+			continue;
+		}
+		list_move_tail(&p->list, &a->threads);
+		a->nthreads++;
+	}
+}
+
+void __init smpboot_discard_prefetch(struct boot_prep_assets *a)
+{
+	struct smpboot_prefetch *p, *next;
+
+	list_for_each_entry_safe(p, next, &a->threads, list) {
+		list_del(&p->list);
+		smpboot_stop_unpublished(p->tsk);
+		kfree(p);
+	}
+}
+#endif
+
+static struct task_struct *
+smpboot_take_prefetch(struct boot_prep_assets *a, struct smp_hotplug_thread *ht)
+{
+	struct smpboot_prefetch *p;
+
+	list_for_each_entry(p, &a->threads, list) {
+		struct task_struct *tsk = p->tsk;
+
+		if (p->ht != ht)
+			continue;
+		list_del(&p->list);
+		kfree(p);
+		return tsk;
+	}
+	return NULL;
+}
+
+static int
+__smpboot_create_thread(struct smp_hotplug_thread *ht, unsigned int cpu,
+			struct boot_prep_assets *a)
+{
+	struct task_struct *tsk;
+
+	if (!cpumask_test_cpu(cpu, ht->cpumask) || *per_cpu_ptr(ht->store, cpu))
+		return 0;
+
+	tsk = a ? smpboot_take_prefetch(a, ht) : NULL;
+	if (!tsk) {
+		tsk = smpboot_alloc_thread(ht, cpu);
+		if (IS_ERR(tsk))
+			return PTR_ERR(tsk);
+	}
 	*per_cpu_ptr(ht->store, cpu) = tsk;
 	if (ht->create) {
 		/*
@@ -211,12 +317,13 @@ __smpboot_create_thread(struct smp_hotplug_thread *ht, unsigned int cpu)
 
 int smpboot_create_threads(unsigned int cpu)
 {
+	struct boot_prep_assets *a = cpuhp_boot_assets(cpu);
 	struct smp_hotplug_thread *cur;
 	int ret = 0;
 
 	mutex_lock(&smpboot_threads_lock);
 	list_for_each_entry(cur, &hotplug_threads, list) {
-		ret = __smpboot_create_thread(cur, cpu);
+		ret = __smpboot_create_thread(cur, cpu, a);
 		if (ret)
 			break;
 	}
@@ -226,11 +333,11 @@ int smpboot_create_threads(unsigned int cpu)
 
 static void smpboot_unpark_thread(struct smp_hotplug_thread *ht, unsigned int cpu)
 {
-	struct task_struct *tsk = *per_cpu_ptr(ht->store, cpu);
+	struct task_struct *tsk;
 
 	if (!cpumask_test_cpu(cpu, ht->cpumask))
 		return;
-
+	tsk = *per_cpu_ptr(ht->store, cpu);
 	if (!ht->selfparking)
 		kthread_unpark(tsk);
 }
@@ -248,11 +355,11 @@ int smpboot_unpark_threads(unsigned int cpu)
 
 static void smpboot_park_thread(struct smp_hotplug_thread *ht, unsigned int cpu)
 {
-	struct task_struct *tsk = *per_cpu_ptr(ht->store, cpu);
+	struct task_struct *tsk;
 
 	if (!cpumask_test_cpu(cpu, ht->cpumask))
 		return;
-
+	tsk = *per_cpu_ptr(ht->store, cpu);
 	if (tsk && !ht->selfparking)
 		kthread_park(tsk);
 }
@@ -273,11 +380,8 @@ static void smpboot_destroy_threads(struct smp_hotplug_thread *ht)
 	unsigned int cpu;
 
 	/* We need to destroy also the parked threads of offline cpus */
-	for_each_possible_cpu(cpu) {
+	for_each_cpu_and(cpu, cpu_possible_mask, ht->cpumask) {
 		struct task_struct *tsk = *per_cpu_ptr(ht->store, cpu);
-
-		if (!cpumask_test_cpu(cpu, ht->cpumask))
-			continue;
 
 		if (tsk) {
 			kthread_stop_put(tsk);
@@ -291,11 +395,11 @@ static void smpboot_destroy_threads(struct smp_hotplug_thread *ht)
  * 					    to hotplug
  * @plug_thread:	Hotplug thread descriptor
  *
- * Creates and starts the threads on online CPUs selected by the descriptor's
- * cpumask, or all online CPUs if no mask is specified.
+ * Creates and starts threads on the online CPUs in the descriptor's mask.
+ * A NULL mask selects all possible CPUs.
  *
- * Return: 0 on success, -EBUSY if a registered descriptor shares the same task
- * storage and has an overlapping CPU mask, or a thread creation error.
+ * Return: 0 on success, -EBUSY for overlapping masks sharing the same store,
+ * or a thread creation error.
  */
 int smpboot_register_percpu_thread(struct smp_hotplug_thread *plug_thread)
 {
@@ -308,7 +412,6 @@ int smpboot_register_percpu_thread(struct smp_hotplug_thread *plug_thread)
 
 	guard(cpus_read_lock)();
 	guard(mutex)(&smpboot_threads_lock);
-
 	list_for_each_entry(ht, &hotplug_threads, list) {
 		if (ht->store != plug_thread->store)
 			continue;
@@ -317,7 +420,7 @@ int smpboot_register_percpu_thread(struct smp_hotplug_thread *plug_thread)
 	}
 
 	for_each_online_cpu(cpu) {
-		ret = __smpboot_create_thread(plug_thread, cpu);
+		ret = __smpboot_create_thread(plug_thread, cpu, NULL);
 		if (ret) {
 			smpboot_destroy_threads(plug_thread);
 			return ret;
@@ -333,7 +436,7 @@ EXPORT_SYMBOL_GPL(smpboot_register_percpu_thread);
  * smpboot_unregister_percpu_thread - Unregister a per_cpu thread related to hotplug
  * @plug_thread:	Hotplug thread descriptor
  *
- * Stops all threads associated with the descriptor, including offline CPUs.
+ * Stops all threads associated with this descriptor, including offline CPUs.
  */
 void smpboot_unregister_percpu_thread(struct smp_hotplug_thread *plug_thread)
 {

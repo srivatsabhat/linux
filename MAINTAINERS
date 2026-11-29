@@ -6815,6 +6815,7 @@ F:	include/linux/cpu.h
 F:	include/linux/cpuhotplug.h
 F:	include/linux/cpuhplock.h
 F:	include/linux/smpboot.h
+F:	kernel/boot-prep.h
 F:	kernel/cpu.c
 F:	kernel/smpboot.*
 F:	rust/helpers/cpu.c

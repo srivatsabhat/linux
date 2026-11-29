@@ -37,6 +37,7 @@
 #include <asm/local.h>
 #include <asm/setup.h>
 
+#include "../boot-prep.h"
 #include "trace.h"
 
 /*
@@ -596,6 +597,9 @@ struct trace_buffer {
 
 	struct rb_irq_work		irq_work;
 	bool				time_stamp_abs;
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+	bool				boot_order_changed;
+#endif
 
 	unsigned long			range_addr_start;
 	unsigned long			range_addr_end;
@@ -2440,10 +2444,10 @@ static void *ring_buffer_desc_page(struct ring_buffer_desc *desc, unsigned int p
 }
 
 static int __rb_allocate_pages(struct ring_buffer_per_cpu *cpu_buffer,
-			       unsigned long nr_pages, struct list_head *pages)
+			       unsigned long nr_pages, struct list_head *pages,
+			       unsigned int subbuf_order)
 {
 	struct trace_buffer *buffer = cpu_buffer->buffer;
-	unsigned int subbuf_order = buffer->subbuf_order;
 	struct ring_buffer_cpu_meta *meta = NULL;
 	struct buffer_page *bpage, *tmp;
 	struct ring_buffer_desc *desc = NULL;
@@ -2550,7 +2554,8 @@ static int rb_allocate_pages(struct ring_buffer_per_cpu *cpu_buffer,
 
 	WARN_ON(!nr_pages);
 
-	if (__rb_allocate_pages(cpu_buffer, nr_pages, &pages))
+	if (__rb_allocate_pages(cpu_buffer, nr_pages, &pages,
+				cpu_buffer->reader_page->order))
 		return -ENOMEM;
 
 	/*
@@ -2569,7 +2574,8 @@ static int rb_allocate_pages(struct ring_buffer_per_cpu *cpu_buffer,
 }
 
 static struct ring_buffer_per_cpu *
-rb_allocate_cpu_buffer(struct trace_buffer *buffer, unsigned long nr_pages, int cpu)
+rb_allocate_cpu_buffer(struct trace_buffer *buffer, unsigned long nr_pages, int cpu,
+		       unsigned int subbuf_order)
 {
 	struct ring_buffer_per_cpu *cpu_buffer __free(kfree) =
 		alloc_cpu_buffer(cpu);
@@ -2595,7 +2601,8 @@ rb_allocate_cpu_buffer(struct trace_buffer *buffer, unsigned long nr_pages, int 
 	bpage = alloc_cpu_page(cpu);
 	if (!bpage)
 		return NULL;
-	bpage->order = cpu_buffer->buffer->subbuf_order;
+	/* All pages in a new CPU buffer must have the reader's order. */
+	bpage->order = subbuf_order;
 
 	rb_check_bpage(cpu_buffer, bpage);
 
@@ -2818,6 +2825,7 @@ static struct trace_buffer *alloc_buffer(unsigned long size, unsigned flags,
 	buffer->flags = flags;
 	buffer->clock = trace_clock_local;
 	buffer->reader_lock_key = key;
+	mutex_init(&buffer->mutex);
 
 	init_irq_work(&buffer->irq_work.work, rb_wake_up_waiters);
 	init_waitqueue_head(&buffer->irq_work.waiters);
@@ -2913,15 +2921,13 @@ static struct trace_buffer *alloc_buffer(unsigned long size, unsigned flags,
 	}
 
 	cpumask_set_cpu(cpu, buffer->cpumask);
-	buffer->buffers[cpu] = rb_allocate_cpu_buffer(buffer, nr_pages, cpu);
+	buffer->buffers[cpu] = rb_allocate_cpu_buffer(buffer, nr_pages, cpu, order);
 	if (!buffer->buffers[cpu])
 		goto fail_free_buffers;
 
 	ret = cpuhp_state_add_instance(CPUHP_TRACE_RB_PREPARE, &buffer->node);
 	if (ret < 0)
 		goto fail_free_buffers;
-
-	mutex_init(&buffer->mutex);
 
 	/* Persistent ring buffer needs to flush cache before reboot. */
 	if (start && end) {
@@ -3359,7 +3365,7 @@ int ring_buffer_resize(struct trace_buffer *buffer, unsigned long size,
 			 */
 			INIT_LIST_HEAD(&cpu_buffer->new_pages);
 			if (__rb_allocate_pages(cpu_buffer, cpu_buffer->nr_pages_to_update,
-						&cpu_buffer->new_pages)) {
+						&cpu_buffer->new_pages, buffer->subbuf_order)) {
 				/* not enough memory for new pages */
 				err = -ENOMEM;
 				goto out_err;
@@ -3429,7 +3435,7 @@ int ring_buffer_resize(struct trace_buffer *buffer, unsigned long size,
 		INIT_LIST_HEAD(&cpu_buffer->new_pages);
 		if (cpu_buffer->nr_pages_to_update > 0 &&
 			__rb_allocate_pages(cpu_buffer, cpu_buffer->nr_pages_to_update,
-					    &cpu_buffer->new_pages)) {
+					    &cpu_buffer->new_pages, buffer->subbuf_order)) {
 			err = -ENOMEM;
 			goto out_err;
 		}
@@ -7488,6 +7494,11 @@ int ring_buffer_subbuf_order_set(struct trace_buffer *buffer, int order)
 	/* Make sure all commits have finished */
 	synchronize_rcu();
 
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+	/* Unlike ring_buffer_resize(), this path doesn't take the CPU lock. */
+	if (system_state < SYSTEM_RUNNING)
+		WRITE_ONCE(buffer->boot_order_changed, true);
+#endif
 	WRITE_ONCE(buffer->subbuf_order, order);
 
 	/* Make sure all new buffers are allocated, before deleting the old ones */
@@ -7519,7 +7530,7 @@ int ring_buffer_subbuf_order_set(struct trace_buffer *buffer, int order)
 		/* Allocate the new size buffer */
 		INIT_LIST_HEAD(&cpu_buffer->new_pages);
 		if (__rb_allocate_pages(cpu_buffer, nr_pages,
-					&cpu_buffer->new_pages)) {
+					&cpu_buffer->new_pages, order)) {
 			/* not enough memory for new pages */
 			err = -ENOMEM;
 			goto error;
@@ -8070,45 +8081,8 @@ static void rb_cpu_sync(void *data)
 	smp_rmb();
 }
 
-/*
- * We only allocate new buffers, never free them if the CPU goes down.
- * If we were to free the buffer, then the user would lose any trace that was in
- * the buffer.
- */
-int trace_rb_cpu_prepare(unsigned int cpu, struct hlist_node *node)
+static void rb_enable_cpu_buffer(struct trace_buffer *buffer, unsigned int cpu)
 {
-	struct trace_buffer *buffer;
-	long nr_pages_same;
-	int cpu_i;
-	unsigned long nr_pages;
-
-	buffer = container_of(node, struct trace_buffer, node);
-	if (cpumask_test_cpu(cpu, buffer->cpumask))
-		return 0;
-
-	nr_pages = 0;
-	nr_pages_same = 1;
-	/* check if all cpu sizes are same */
-	for_each_buffer_cpu(buffer, cpu_i) {
-		/* fill in the size from first enabled cpu */
-		if (nr_pages == 0)
-			nr_pages = buffer->buffers[cpu_i]->nr_pages;
-		if (nr_pages != buffer->buffers[cpu_i]->nr_pages) {
-			nr_pages_same = 0;
-			break;
-		}
-	}
-	/* allocate minimum pages, user can later expand it */
-	if (!nr_pages_same)
-		nr_pages = 2;
-	buffer->buffers[cpu] =
-		rb_allocate_cpu_buffer(buffer, nr_pages, cpu);
-	if (!buffer->buffers[cpu]) {
-		WARN(1, "failed to allocate ring buffer on CPU %u\n",
-		     cpu);
-		return -ENOMEM;
-	}
-
 	/*
 	 * Ensure trace_buffer readers observe the newly allocated
 	 * ring_buffer_per_cpu before they check the cpumask. Instead of using a
@@ -8121,6 +8095,152 @@ int trace_rb_cpu_prepare(unsigned int cpu, struct hlist_node *node)
 	}
 
 	cpumask_set_cpu(cpu, buffer->cpumask);
+}
+
+static unsigned long rb_cpu_prepare_pages(struct trace_buffer *buffer, bool prefetch)
+{
+	unsigned long nr_pages = 0;
+	int cpu;
+
+	for_each_buffer_cpu(buffer, cpu) {
+		struct ring_buffer_per_cpu *b = READ_ONCE(buffer->buffers[cpu]);
+
+		if (!b || (prefetch && (b->nr_pages < 2 || rb_is_static(b))))
+			return 0;
+		if (!nr_pages)
+			nr_pages = b->nr_pages;
+		if (nr_pages != b->nr_pages)
+			return prefetch ? 0 : 2;
+	}
+	return nr_pages;
+}
+
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+static bool rb_can_prefetch(struct trace_buffer *buffer)
+{
+	return !buffer->remote && !buffer->range_addr_start && !buffer->range_addr_end &&
+		!buffer->meta && !(READ_ONCE(buffer->flags) & ~RB_FL_OVERWRITE) &&
+		!READ_ONCE(buffer->boot_order_changed);
+}
+
+unsigned long __init trace_rb_prefetch_pages(struct hlist_node *node)
+{
+	struct trace_buffer *buffer = container_of(node, struct trace_buffer, node);
+	unsigned long nr_pages;
+
+	/* Only the BP walks the live CPU bitmap, before dispatching work. */
+	lockdep_assert_cpus_held();
+	if (!mutex_trylock(&buffer->mutex))
+		return 0;
+	nr_pages = rb_can_prefetch(buffer) ? rb_cpu_prepare_pages(buffer, true) : 0;
+	mutex_unlock(&buffer->mutex);
+	return nr_pages;
+}
+
+void __init trace_rb_prefetch_cpu(unsigned int cpu, struct hlist_node *node,
+				  unsigned long pages, struct boot_prep_assets *a)
+{
+	struct trace_buffer *buffer = container_of(node, struct trace_buffer, node);
+	struct ring_buffer_per_cpu *cpu_buffer;
+	unsigned int order = READ_ONCE(buffer->subbuf_order);
+
+	/*
+	 * Instance removal and resizing take cpus_read_lock(). Other CPUs
+	 * can be added to the bitmap now, but this CPU is ours. Allocate
+	 * with a single subbuffer order; recheck it at publication since
+	 * ring_buffer_subbuf_order_set() only needs buffer->mutex.
+	 */
+	if (!pages || !rb_can_prefetch(buffer) || cpumask_test_cpu(cpu, buffer->cpumask))
+		return;
+	cpu_buffer = rb_allocate_cpu_buffer(buffer, pages, cpu, order);
+	if (!cpu_buffer)
+		return;
+	if (unlikely(READ_ONCE(buffer->boot_order_changed))) {
+		rb_free_cpu_buffer(cpu_buffer);
+		return;
+	}
+	/* new_pages has no resize users until the buffer is published. */
+	list_add_tail(&cpu_buffer->new_pages, &a->buffers);
+	a->nbuffers++;
+}
+
+void __init trace_rb_discard_prefetch(struct boot_prep_assets *a)
+{
+	struct ring_buffer_per_cpu *b, *next;
+
+	list_for_each_entry_safe(b, next, &a->buffers, new_pages) {
+		list_del_init(&b->new_pages);
+		rb_free_cpu_buffer(b);
+	}
+}
+
+static bool rb_use_prefetch(struct trace_buffer *buffer, unsigned int cpu)
+{
+	struct boot_prep_assets *a = cpuhp_boot_assets(cpu);
+	struct ring_buffer_per_cpu *b, *sample;
+	unsigned int first;
+	bool used = false;
+
+	if (!a)
+		return false;
+	list_for_each_entry(b, &a->buffers, new_pages) {
+		if (b->cpu != cpu || b->buffer != buffer)
+			continue;
+		if (!mutex_trylock(&buffer->mutex))
+			break;
+		/*
+		 * The snapshot was uniform. The CPU writer excludes resize,
+		 * swaps require equal sizes, and an order change disqualifies
+		 * the buffer. PREPAREs since the snapshot therefore added
+		 * that same size. Check one member rather than rescan the mask.
+		 */
+		first = cpumask_first(buffer->cpumask);
+		sample = first < nr_cpu_ids ? READ_ONCE(buffer->buffers[first]) : NULL;
+		if (sample && rb_can_prefetch(buffer) && b->nr_pages == sample->nr_pages &&
+		    b->reader_page->order == buffer->subbuf_order) {
+			list_del_init(&b->new_pages);
+			buffer->buffers[cpu] = b;
+			rb_enable_cpu_buffer(buffer, cpu);
+			used = true;
+		}
+		mutex_unlock(&buffer->mutex);
+		break;
+	}
+	return used;
+}
+#else
+static bool rb_use_prefetch(struct trace_buffer *buffer, unsigned int cpu)
+{
+	return false;
+}
+#endif
+
+/*
+ * We only allocate new buffers, never free them if the CPU goes down.
+ * If we were to free the buffer, then the user would lose any trace that was in
+ * the buffer.
+ */
+int trace_rb_cpu_prepare(unsigned int cpu, struct hlist_node *node)
+{
+	struct trace_buffer *buffer = container_of(node, struct trace_buffer, node);
+	unsigned long nr_pages;
+
+	if (cpumask_test_cpu(cpu, buffer->cpumask))
+		return 0;
+	if (rb_use_prefetch(buffer, cpu))
+		return 0;
+
+	nr_pages = rb_cpu_prepare_pages(buffer, false);
+	if (WARN_ON_ONCE(nr_pages < 2))
+		return -EINVAL;
+
+	buffer->buffers[cpu] = rb_allocate_cpu_buffer(buffer, nr_pages, cpu,
+						      READ_ONCE(buffer->subbuf_order));
+	if (!buffer->buffers[cpu]) {
+		WARN(1, "failed to allocate ring buffer on CPU %u\n", cpu);
+		return -ENOMEM;
+	}
+	rb_enable_cpu_buffer(buffer, cpu);
 	return 0;
 }
 

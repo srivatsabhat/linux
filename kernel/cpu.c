@@ -38,17 +38,20 @@
 #include <linux/cc_platform.h>
 #include <linux/parser.h>
 #include <linux/workqueue.h>
+#include <linux/ring_buffer.h>
 
 #include <trace/events/power.h>
 #define CREATE_TRACE_POINTS
 #include <trace/events/cpuhp.h>
 
 #include "smpboot.h"
+#include "boot-prep.h"
 
 /**
  * struct cpuhp_cpu_state - Per cpu hotplug state storage
  * @state:	The current cpu state
  * @target:	The target state
+ * @boot_assets:	Resources staged for this CPU's PREPARE callbacks, or NULL
  * @fail:	Current CPU hotplug callback state
  * @thread:	Pointer to the hotplug thread
  * @should_run:	Thread should execute
@@ -81,6 +84,9 @@ struct cpuhp_cpu_state {
 	atomic_t		ap_sync_state;
 	struct completion	done_up;
 	struct completion	done_down;
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+	struct boot_prep_assets *boot_assets;
+#endif
 #endif
 };
 
@@ -1856,9 +1862,14 @@ bool __weak arch_cpuhp_init_parallel_bringup(void)
 #if defined(CONFIG_X86_64) && defined(CONFIG_HOTPLUG_CPU) && defined(CONFIG_HOTPLUG_CORE_SYNC_FULL)
 enum boot_ready_policy {
 	BOOT_SWEEPS, BOOT_READY_BP, BOOT_READY_FINISH, BOOT_READY_SEND,
-	BOOT_READY_LOCAL, BOOT_READY_HELP,
+	BOOT_READY_LOCAL, BOOT_READY_HELP, BOOT_READY_ROLL, BOOT_READY_STAGE, BOOT_READY_PREP,
 };
 static enum boot_ready_policy boot_ready_policy __initdata;
+
+struct boot_prep_assets *cpuhp_boot_assets(unsigned int cpu)
+{
+	return READ_ONCE(per_cpu(cpuhp_state, cpu).boot_assets);
+}
 
 static int __init cpuhp_ready_setup(char *arg)
 {
@@ -1866,6 +1877,12 @@ static int __init cpuhp_ready_setup(char *arg)
 		boot_ready_policy = BOOT_READY_BP;
 	else if (arg && !strcmp(arg, "help"))
 		boot_ready_policy = BOOT_READY_HELP;
+	else if (arg && !strcmp(arg, "roll"))
+		boot_ready_policy = BOOT_READY_ROLL;
+	else if (arg && !strcmp(arg, "stage"))
+		boot_ready_policy = BOOT_READY_STAGE;
+	else if (arg && !strcmp(arg, "prep"))
+		boot_ready_policy = BOOT_READY_PREP;
 	else if (arg && !strcmp(arg, "finish"))
 		boot_ready_policy = BOOT_READY_FINISH;
 	else if (arg && !strcmp(arg, "send"))
@@ -1887,6 +1904,25 @@ struct boot_send {
 	bool queued, wrong_owner;
 };
 
+#define BOOT_READY_BURST 4
+
+struct boot_rb_shape {
+	struct hlist_node *node;
+	unsigned long pages;
+};
+
+struct boot_stage {
+	struct work_struct work;
+	struct boot_prep_assets assets;
+	const struct boot_rb_shape *rings;
+	unsigned int nr_rings, cpu, owner;
+	bool queued;
+};
+
+struct boot_stage_stats {
+	unsigned int targets, remote, threads, buffers, workers, csd;
+};
+
 struct boot_ready {
 	struct boot_send *tx;
 	struct workqueue_struct *send_wq;
@@ -1894,6 +1930,9 @@ struct boot_ready {
 	struct kthread_work work;
 	struct completion done;
 	unsigned int owner, target, helped, failures;
+	struct boot_stage *stages;
+	struct boot_stage_stats staged;
+	unsigned int cursor;
 	bool busy, no_worker;
 };
 
@@ -1964,6 +2003,118 @@ static void __init boot_native_send(struct work_struct *work)
 	migrate_enable();
 }
 
+static struct boot_rb_shape *__init boot_ring_shapes(unsigned int *nr)
+{
+#ifdef CONFIG_RING_BUFFER
+	struct cpuhp_step *step = cpuhp_get_step(CPUHP_TRACE_RB_PREPARE);
+	struct boot_rb_shape *rings;
+	struct hlist_node *node;
+	unsigned int count = 0;
+
+	if (!step->multi_instance || step->startup.multi != trace_rb_cpu_prepare)
+		return NULL;
+	hlist_for_each(node, &step->list)
+		count++;
+	if (!count)
+		return NULL;
+	rings = kcalloc(count, sizeof(*rings), GFP_KERNEL);
+	if (!rings)
+		return NULL;	/* Ordinary CPUHP allocation remains authoritative. */
+	hlist_for_each(node, &step->list) {
+		unsigned long pages = trace_rb_prefetch_pages(node);
+
+		if (!pages)
+			continue;
+		rings[*nr].node = node;
+		rings[(*nr)++].pages = pages;
+	}
+	return rings;
+#else
+	return NULL;
+#endif
+}
+
+static void __init boot_stage_work(struct work_struct *work)
+{
+	struct boot_stage *s = container_of(work, struct boot_stage, work);
+	struct boot_prep_assets *a = &s->assets;
+	unsigned int cpu = s->cpu;
+
+	/* No published target state or startup hook is owned by this work. */
+	migrate_disable();
+	if (raw_smp_processor_id() != s->owner)
+		goto out;
+	trace_cpuhp_ready_stage(cpu, true, 0, 0, 0, 0);
+	smpboot_prefetch_cpu(cpu, a);
+	wq_prefetch_cpu(cpu, a);
+	smpcfd_prefetch_cpu(cpu, a);
+#ifdef CONFIG_RING_BUFFER
+	for (unsigned int i = 0; i < s->nr_rings; i++)
+		trace_rb_prefetch_cpu(cpu, s->rings[i].node, s->rings[i].pages, a);
+#endif
+	trace_cpuhp_ready_stage(cpu, false, a->nthreads, a->nbuffers, a->nworkers, a->ncsd);
+out:
+	migrate_enable();
+}
+
+static void __init boot_stage_discard(struct boot_stage *s)
+{
+	smpboot_discard_prefetch(&s->assets);
+	wq_discard_prefetch(&s->assets);
+	smpcfd_discard_prefetch(&s->assets);
+#ifdef CONFIG_RING_BUFFER
+	trace_rb_discard_prefetch(&s->assets);
+#endif
+}
+
+/*
+ * The BP pins registered instances with the real hotplug writer. Start the
+ * remote allocations first; consume them at their usual callback positions.
+ * Never let a scratch object or its registration pointer escape this window.
+ */
+static struct boot_rb_shape *__init
+boot_stage_start(struct boot_ready *ctx, const struct cpumask *launches,
+		 const struct cpumask *owners, unsigned int width)
+{
+	static struct cpumask avail __initdata;
+	struct boot_rb_shape *rings;
+	unsigned int cpu, i = 0, nr_rings = 0;
+
+	rings = boot_ring_shapes(&nr_rings);
+	cpumask_copy(&avail, owners);
+	for_each_cpu(cpu, launches) {
+		struct boot_stage *s = &ctx->stages[i];
+		int node = cpu_to_node(cpu);
+		unsigned int owner = nr_cpu_ids;
+
+		if (cpumask_empty(&avail))
+			cpumask_copy(&avail, owners);
+		if (node != NUMA_NO_NODE)
+			owner = cpumask_next_and_wrap(ctx->cursor, &avail, cpumask_of_node(node));
+		if (owner >= nr_cpu_ids)
+			owner = cpumask_next_wrap(ctx->cursor, &avail);
+		ctx->cursor = owner;
+		cpumask_clear_cpu(owner, &avail);
+		*s = (struct boot_stage){ .cpu = cpu, .owner = owner,
+					  .rings = rings, .nr_rings = nr_rings };
+		INIT_LIST_HEAD(&s->assets.threads);
+		INIT_LIST_HEAD(&s->assets.workers);
+		INIT_LIST_HEAD(&s->assets.buffers);
+		if (owner != get_boot_cpu_id() &&
+		    per_cpu(cpuhp_state, cpu).state == CPUHP_OFFLINE &&
+		    per_cpu(cpuhp_state, cpu).fail == CPUHP_INVALID &&
+		    !cpu_hotplug_disabled && cpu_present(cpu) && cpu_bootable(cpu)) {
+			INIT_WORK(&s->work, boot_stage_work);
+			s->queued = queue_work_on(owner, ctx->send_wq, &s->work);
+			if (WARN_ON_ONCE(!s->queued))
+				panic("CPUHP prep: duplicate helper work for CPU%u", cpu);
+		}
+		if (++i == width)
+			break;
+	}
+	return rings;
+}
+
 /* Return with no ticket in flight and no provisional KICK visible to CPUHP. */
 static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *launches,
 				     struct cpumask *pending, struct cpumask *retry,
@@ -1971,6 +2122,8 @@ static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *lau
 {
 	static struct cpumask owners __initdata, batch __initdata;
 	unsigned int bp = get_boot_cpu_id(), cpu, n, owner;
+	unsigned int index = 0;
+	struct boot_rb_shape *rings = NULL;
 	struct boot_send *tx;
 
 	cpu_maps_update_begin();
@@ -1982,21 +2135,51 @@ static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *lau
 	/* Send from APs first; the BP can send while their work is in flight. */
 	owner = cpumask_next_wrap(bp, &owners);
 	n = max(4U, cpumask_weight(&owners));
+	/* Recheck readiness after four launches, not after one per sender. */
+	if (boot_ready_policy >= BOOT_READY_ROLL)
+		n = BOOT_READY_BURST;
+	if (ctx->stages)
+		rings = boot_stage_start(ctx, launches, &owners, n);
 	cpumask_clear(&batch);
 	while (n-- && !cpumask_empty(launches)) {
 		struct cpuhp_cpu_state *st;
+		struct boot_stage *s = ctx->stages ? &ctx->stages[index++] : NULL;
 		int ret;
 
 		cpu = cpumask_first(launches);
 		cpumask_clear_cpu(cpu, launches);
 		st = per_cpu_ptr(&cpuhp_state, cpu);
 		tx = &ctx->tx[cpu];
+		if (s && s->queued)
+			flush_work(&s->work);
 		if (cpu_hotplug_disabled || !cpu_present(cpu) || !cpu_bootable(cpu) ||
 		    st->state != CPUHP_OFFLINE || st->fail != CPUHP_INVALID) {
+			if (s)
+				boot_stage_discard(s);
 			cpumask_set_cpu(cpu, retry);
 			continue;
 		}
+		if (s) {
+			if (WARN_ON_ONCE(s->cpu != cpu))
+				panic("CPUHP prep: wrong ticket for CPU%u", cpu);
+			if (s->owner == bp)
+				boot_stage_work(&s->work);
+			WRITE_ONCE(st->boot_assets, &s->assets);
+		}
 		ret = cpu_up_cpuslocked(cpu, 0, CPUHP_BP_KICK_AP - 1);
+		if (s) {
+			struct boot_prep_assets *a = &s->assets;
+
+			WRITE_ONCE(st->boot_assets, NULL);
+			ctx->staged.targets++;
+			ctx->staged.remote += s->queued && (a->nthreads || a->nbuffers ||
+							    a->nworkers || a->ncsd);
+			ctx->staged.threads += a->nthreads;
+			ctx->staged.buffers += a->nbuffers;
+			ctx->staged.workers += a->nworkers;
+			ctx->staged.csd += a->ncsd;
+			boot_stage_discard(s);
+		}
 		if (!ret && !cpuhp_can_boot_ap(cpu))
 			ret = -EAGAIN;
 		if (!ret)
@@ -2010,7 +2193,7 @@ static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *lau
 		}
 		cpuhp_set_state(cpu, st, CPUHP_BP_KICK_AP);
 		tx->cpu = cpu;
-		tx->owner = boot_ready_policy == BOOT_READY_LOCAL ? bp : owner;
+		tx->owner = s ? s->owner : (boot_ready_policy == BOOT_READY_LOCAL ? bp : owner);
 		owner = cpumask_next_wrap(owner, &owners);
 		cpumask_set_cpu(cpu, &batch);
 		if (tx->owner == bp) {
@@ -2040,6 +2223,7 @@ static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *lau
 		per_cpu(cpuhp_state, cpu).state = CPUHP_BP_KICK_AP;
 		cpumask_set_cpu(cpu, pending);
 	}
+	kfree(rings);
 	cpus_write_unlock();
 	arch_smt_update();
 	cpu_maps_update_done();
@@ -2056,6 +2240,7 @@ static bool __init boot_ready_mask(struct boot_ready *ctx, const struct cpumask 
 	u64 start = ktime_get_ns(), last_send = start;
 	unsigned int remote = 0;
 
+	memset(&ctx->staged, 0, sizeof(ctx->staged));
 	cpumask_clear(&launches);
 	cpumask_clear(&pending);
 	cpumask_clear(&retry);
@@ -2142,6 +2327,11 @@ static bool __init boot_ready_mask(struct boot_ready *ctx, const struct cpumask 
 			nr, cpumask_weight(&senders), remote, last_send - start,
 			ktime_get_ns() - start);
 	}
+	if (ctx->stages && nr)
+		pr_info("CPUHP prep: targets=%u remote=%u threads=%u buffers=%u workers=%u csd=%u quantum=%u\n",
+			ctx->staged.targets, ctx->staged.remote, ctx->staged.threads,
+			ctx->staged.buffers, ctx->staged.workers, ctx->staged.csd,
+			BOOT_READY_BURST);
 	return !failed && ctx->failures == helper_errors;
 }
 
@@ -2177,6 +2367,15 @@ static bool __init cpuhp_ready_boot(unsigned int max_cpus)
 			return false;
 		}
 	}
+	if (boot_ready_policy >= BOOT_READY_STAGE) {
+		ctx.stages = kcalloc(BOOT_READY_BURST, sizeof(*ctx.stages), GFP_KERNEL);
+		if (!ctx.stages) {
+			destroy_workqueue(ctx.send_wq);
+			kfree(ctx.tx);
+			return false;
+		}
+		ctx.cursor = get_boot_cpu_id();
+	}
 	init_completion(&ctx.done);
 	kthread_init_work(&ctx.work, boot_ready_finish);
 	if (cpuhp_smt_aware()) {
@@ -2197,6 +2396,7 @@ done:
 		kthread_destroy_worker(ctx.worker);
 	if (ctx.send_wq)
 		destroy_workqueue(ctx.send_wq);
+	kfree(ctx.stages);
 	kfree(ctx.tx);
 	return true;
 }

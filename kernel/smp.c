@@ -36,6 +36,7 @@
 #include <trace/events/csd.h>
 #undef CREATE_TRACE_POINTS
 
+#include "boot-prep.h"
 #include "smpboot.h"
 #include "sched/smp.h"
 
@@ -55,6 +56,25 @@ static DEFINE_PER_CPU(atomic_t, trigger_backtrace) = ATOMIC_INIT(1);
 
 static void __flush_smp_call_function_queue(bool warn_cpu_offline);
 
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+void __init smpcfd_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a)
+{
+	/* Only the first PREPARE for this CPU can install cfd->csd. */
+	if (per_cpu(cfd_data, cpu).csd || a->csd)
+		return;
+
+	a->csd = alloc_percpu(call_single_data_t);
+	if (a->csd)
+		a->ncsd++;
+}
+
+void __init smpcfd_discard_prefetch(struct boot_prep_assets *a)
+{
+	free_percpu(a->csd);
+	a->csd = NULL;
+}
+#endif
+
 int smpcfd_prepare_cpu(unsigned int cpu)
 {
 	struct call_function_data *cfd = &per_cpu(cfd_data, cpu);
@@ -73,8 +93,16 @@ int smpcfd_prepare_cpu(unsigned int cpu)
 	 * not freed when the CPU is offlined, so csd_lock_wait() can access
 	 * it even when the CPU was offlined after preemption was re-enabled.
 	 */
-	if (!cfd->csd)
-		cfd->csd = alloc_percpu(call_single_data_t);
+	if (!cfd->csd) {
+		struct boot_prep_assets *a = cpuhp_boot_assets(cpu);
+
+		if (a && a->csd) {
+			cfd->csd = a->csd;
+			a->csd = NULL;
+		} else {
+			cfd->csd = alloc_percpu(call_single_data_t);
+		}
+	}
 	if (!cfd->csd) {
 		free_cpumask_var(cfd->cpumask);
 		free_cpumask_var(cfd->cpumask_ipi);
