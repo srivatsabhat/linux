@@ -48,6 +48,10 @@
 #include "smpboot.h"
 #include "boot-prep.h"
 
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+#include <asm/boot-discovery.h>
+#endif
+
 #if defined(HAVE_CPUHP_FINISH_TIMING) && defined(CONFIG_HYPERV)
 #include <asm/mshyperv.h>
 #endif
@@ -603,6 +607,10 @@ void cpuhp_ap_sync_alive(void)
 
 	cpuhp_ap_update_sync_state(SYNC_STATE_ALIVE);
 
+#ifdef HAVE_X86_BOOT_DISCOVERY
+	if (unlikely(READ_ONCE(x86_boot_id_active)))
+		x86_boot_capture_identity(st, SYNC_STATE_ALIVE);
+#endif
 	/* Wait for the control CPU to release it. */
 	while (atomic_read(st) != SYNC_STATE_SHOULD_ONLINE)
 		cpu_relax();
@@ -2414,6 +2422,7 @@ static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *lau
 			continue;
 		}
 		cpuhp_set_state(cpu, st, CPUHP_BP_KICK_AP);
+		x86_boot_discovery_arm(cpu);
 		tx->cpu = cpu;
 		tx->owner = s ? s->owner : (boot_ready_policy == BOOT_READY_LOCAL ? bp : owner);
 		owner = cpumask_next_wrap(owner, &owners);
@@ -2599,8 +2608,10 @@ static bool __init cpuhp_ready_boot(unsigned int max_cpus)
 		ctx.cursor = get_boot_cpu_id();
 	}
 	init_completion(&ctx.done);
-	if (boot_ready_policy == BOOT_READY_PREP)
+	if (boot_ready_policy == BOOT_READY_PREP) {
 		finish_alloc();
+		x86_boot_discovery_begin();
+	}
 	kthread_init_work(&ctx.work, boot_ready_finish);
 	if (cpuhp_smt_aware()) {
 		cpumask_and(&mask, cpu_present_mask, cpuhp_get_primary_thread_mask());
@@ -2620,6 +2631,8 @@ done:
 		kthread_destroy_worker(ctx.worker);
 	if (ctx.send_wq)
 		destroy_workqueue(ctx.send_wq);
+	if (boot_ready_policy == BOOT_READY_PREP)
+		x86_boot_discovery_end();
 	kfree(ctx.stages);
 	kfree(ctx.tx);
 	return true;

@@ -1034,6 +1034,16 @@ Kernel parameters
 			on every CPU online, such as boot, and resume from suspend.
 			Default: 10000
 
+	cpuhp.discovery=	[X86-64,EARLY] Experimental native AMD boot
+			optimization, only in admitted cpuhp.ready=prep.
+			identify: pre-read AP-private brand words after microcode
+			and ALIVE; group identical scattered CPUID queries at
+			the original feature-discovery site. maps: index candidate
+			peers for the existing sibling/cache/die/package tests.
+			both: combine the two. verify: also compare against live
+			CPUID and full topology scans (not a speed mode).
+			Default: ordinary identification and whole-mask scans.
+
 	cpuhp.finish_clock=	[X86-64,EARLY] Time full ONLINE transactions
 			only during admitted cpuhp.ready=prep bring-up. hv-ref
 			uses the Hyper-V partition reference counter (100 ns);

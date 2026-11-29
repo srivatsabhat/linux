@@ -32,6 +32,7 @@
 #include <asm/alternative.h>
 #include <asm/cmdline.h>
 #include <asm/cpuid/api.h>
+#include <asm/boot-discovery.h>
 #include <asm/perf_event.h>
 #include <asm/mmu_context.h>
 #include <asm/doublefault.h>
@@ -824,7 +825,7 @@ void __init switch_gdt_and_percpu_base(int cpu)
 
 static const struct cpu_dev *cpu_devs[X86_VENDOR_NUM] = {};
 
-static void get_model_name(struct cpuinfo_x86 *c)
+static void get_model_name(struct cpuinfo_x86 *c, struct x86_boot_identity *id)
 {
 	unsigned int *v;
 	char *p, *q, *s;
@@ -833,9 +834,19 @@ static void get_model_name(struct cpuinfo_x86 *c)
 		return;
 
 	v = (unsigned int *)c->x86_model_id;
-	cpuid(0x80000002, &v[0], &v[1], &v[2], &v[3]);
-	cpuid(0x80000003, &v[4], &v[5], &v[6], &v[7]);
-	cpuid(0x80000004, &v[8], &v[9], &v[10], &v[11]);
+	if (id && !id->verify && id->max_ext == c->extended_cpuid_level) {
+		memcpy(v, id->brand, sizeof(id->brand));
+		id->consumed = true;
+	} else {
+		cpuid(0x80000002, &v[0], &v[1], &v[2], &v[3]);
+		cpuid(0x80000003, &v[4], &v[5], &v[6], &v[7]);
+		cpuid(0x80000004, &v[8], &v[9], &v[10], &v[11]);
+		if (id && id->verify) {
+			id->consumed = id->max_ext == c->extended_cpuid_level &&
+				       !memcmp(v, id->brand, sizeof(id->brand));
+			id->mismatch |= !id->consumed;
+		}
+	}
 	c->x86_model_id[48] = 0;
 
 	/* Trim whitespace */
@@ -1017,7 +1028,7 @@ static void init_speculation_control(struct cpuinfo_x86 *c)
 	}
 }
 
-void get_cpu_cap(struct cpuinfo_x86 *c)
+static void __get_cpu_cap(struct cpuinfo_x86 *c, struct x86_boot_identity *id)
 {
 	u32 eax, ebx, ecx, edx;
 
@@ -1085,7 +1096,10 @@ void get_cpu_cap(struct cpuinfo_x86 *c)
 	if (c->extended_cpuid_level >= 0x80000021)
 		c->x86_capability[CPUID_8000_0021_EAX] = cpuid_eax(0x80000021);
 
-	init_scattered_cpuid_features(c);
+	if (id)
+		x86_boot_scattered(c, id);
+	else
+		init_scattered_cpuid_features(c);
 	init_speculation_control(c);
 
 	if (IS_ENABLED(CONFIG_X86_64) || cpu_has(c, X86_FEATURE_SEP))
@@ -1097,6 +1111,11 @@ void get_cpu_cap(struct cpuinfo_x86 *c)
 	 * several times during CPU initialization.
 	 */
 	apply_forced_caps(c);
+}
+
+void get_cpu_cap(struct cpuinfo_x86 *c)
+{
+	__get_cpu_cap(c, NULL);
 }
 
 void get_cpu_address_sizes(struct cpuinfo_x86 *c)
@@ -1966,6 +1985,8 @@ void check_null_seg_clears_base(struct cpuinfo_x86 *c)
 
 static void generic_identify(struct cpuinfo_x86 *c)
 {
+	struct x86_boot_identity *id;
+
 	c->extended_cpuid_level = 0;
 
 	if (!cpuid_feature())
@@ -1979,11 +2000,12 @@ static void generic_identify(struct cpuinfo_x86 *c)
 	cpu_detect(c);
 	get_cpu_vendor(c);
 	intel_unlock_cpuid_leafs(c);
-	get_cpu_cap(c);
+	id = x86_boot_identity_for(c);
+	__get_cpu_cap(c, id);
 
 	get_cpu_address_sizes(c);
 
-	get_model_name(c); /* Default name */
+	get_model_name(c, id); /* Default name */
 
 	/*
 	 * ESPFIX is a strange bug.  All real CPUs have it.  Paravirt

@@ -63,7 +63,13 @@
 #include <linux/mc146818rtc.h>
 #include <linux/acpi.h>
 
+#include <linux/cc_platform.h>
+#include <linux/hash.h>
+#include <linux/slab.h>
+
 #include <asm/acpi.h>
+#include <asm/boot-discovery.h>
+#include <asm/hypervisor.h>
 #include <asm/cacheinfo.h>
 #include <asm/cpuid/api.h>
 #include <asm/desc.h>
@@ -708,12 +714,275 @@ int arch_sched_node_distance(int from, int to)
 }
 #endif /* CONFIG_NUMA */
 
-void set_cpu_sibling_map(int cpu)
+static void check_package_nodes(struct cpuinfo_x86 *c, struct cpuinfo_x86 *o)
+{
+	if (match_pkg(c, o) && !topology_same_node(c, o))
+		WARN_ON_ONCE(topology_num_nodes_per_package() == 1);
+}
+
+struct boot_peer_index;
+#ifdef HAVE_X86_BOOT_DISCOVERY
+enum { DISC_ID = 1, DISC_MAPS = 2, DISC_CHECK = 4 };
+enum peer_key { PK_PKG, PK_DIE, PK_CORE, PK_CU, PK_LLC, PK_L2, PK_NR };
+
+#define PEER_BITS 6
+struct boot_peer_index {
+	struct rcu_head rcu;
+	bool invalid, verify;
+	unsigned int nr, indexed, mismatches;
+	u64 visits, full;
+	cpumask_t seen, smt, sets[PK_NR][1 << PEER_BITS];
+};
+static struct boot_peer_index __rcu *boot_peers;
+static unsigned int requested_discovery __initdata;
+static unsigned int admitted_discovery __initdata;
+bool x86_boot_id_active __read_mostly;
+static DEFINE_PER_CPU(struct x86_boot_identity, boot_identity);
+
+static int __init parse_discovery(char *arg)
+{
+	if (!arg)
+		return -EINVAL;
+	if (!strcmp(arg, "both"))
+		requested_discovery = DISC_ID | DISC_MAPS;
+	else if (!strcmp(arg, "identify"))
+		requested_discovery = DISC_ID;
+	else if (!strcmp(arg, "maps"))
+		requested_discovery = DISC_MAPS;
+	else if (!strcmp(arg, "verify"))
+		requested_discovery = DISC_ID | DISC_MAPS | DISC_CHECK;
+	else
+		return -EINVAL;
+	return 0;
+}
+early_param("cpuhp.discovery", parse_discovery);
+
+/* RCU is not watching yet: native CPUID and private stores only. */
+void noinstr x86_boot_capture_identity(atomic_t *sync, int alive)
+{
+	struct x86_boot_identity *id = raw_cpu_ptr(&boot_identity);
+	u32 a = 0, b, c = 0, d;
+	int i;
+
+	/* Pair with the controller publishing this target's one-shot request. */
+	if (!smp_load_acquire(&id->armed))
+		return;
+	WRITE_ONCE(id->armed, false);
+	native_cpuid(&a, &b, &c, &d);
+	/* AuthenticAMD in EBX, EDX, ECX. Never reuse the BSP's results. */
+	if (b != 0x68747541 || d != 0x69746e65 || c != 0x444d4163)
+		return;
+	a = 0x80000000;
+	c = 0;
+	native_cpuid(&a, &b, &c, &d);
+	id->max_ext = a;
+	id->early_queries = 2;
+	if ((a & 0xffff0000) == 0x80000000 && a >= 0x80000004) {
+		for (i = 0; i < 3; i++) {
+			u32 *v = &id->brand[4 * i];
+
+			v[0] = 0x80000002 + i;
+			v[2] = 0;
+			native_cpuid(&v[0], &v[1], &v[2], &v[3]);
+		}
+		id->early_queries += 3;
+	}
+	id->before_grant = raw_atomic_read(sync) == alive;
+	id->captured = true;
+}
+
+struct x86_boot_identity *x86_boot_identity_for(struct cpuinfo_x86 *c)
+{
+	struct x86_boot_identity *id;
+
+	if (!READ_ONCE(x86_boot_id_active) || c != raw_cpu_ptr(&cpu_info))
+		return NULL;
+	id = raw_cpu_ptr(&boot_identity);
+	if (!id->captured || id->taken || c->x86_vendor != X86_VENDOR_AMD)
+		return NULL;
+	id->taken = true;
+	return id;
+}
+
+static cpumask_t *peer_set(struct boot_peer_index *d, enum peer_key kind, u32 id)
+{
+	return &d->sets[kind][hash_32(id, PEER_BITS)];
+}
+
+static u32 peer_die(struct cpuinfo_x86 *c)
+{
+	return c->topo.die_id ^ hash_32(c->topo.pkg_id, 32);
+}
+
+static bool peer_add(struct boot_peer_index *d, unsigned int cpu)
+{
+	struct cpuinfo_x86 *c = &cpu_data(cpu);
+	u32 die = peer_die(c);
+
+	if (c->topo.pkg_id == BAD_APICID || c->topo.die_id == BAD_APICID ||
+	    c->topo.core_id == BAD_APICID || cpumask_test_and_set_cpu(cpu, &d->seen)) {
+		d->invalid = true;
+		return false;
+	}
+	cpumask_set_cpu(cpu, peer_set(d, PK_PKG, c->topo.pkg_id));
+	cpumask_set_cpu(cpu, peer_set(d, PK_DIE, die));
+	cpumask_set_cpu(cpu, peer_set(d, PK_CORE, die ^ hash_32(c->topo.core_id, 32)));
+	if (c->topo.cu_id != 0xff)
+		cpumask_set_cpu(cpu, peer_set(d, PK_CU, die ^ hash_32(c->topo.cu_id, 32)));
+	if (per_cpu_llc_id(cpu) != BAD_APICID)
+		cpumask_set_cpu(cpu, peer_set(d, PK_LLC, per_cpu_llc_id(cpu)));
+	if (per_cpu_l2c_id(cpu) != BAD_APICID)
+		cpumask_set_cpu(cpu, peer_set(d, PK_L2, per_cpu_l2c_id(cpu)));
+	d->nr++;
+	return true;
+}
+
+void __init x86_boot_discovery_begin(void)
+{
+	struct boot_peer_index *d;
+	unsigned int cpu;
+
+	if (!requested_discovery)
+		return;
+	/* Only the reviewed native AMD path, including the ordinary Hyper-V guest. */
+	if (boot_cpu_data.x86_vendor != X86_VENDOR_AMD || !x86_boot_native_cpuid() ||
+	    cc_platform_has(CC_ATTR_GUEST_MEM_ENCRYPT) ||
+	    (!hypervisor_is_type(X86_HYPER_NATIVE) && !hypervisor_is_type(X86_HYPER_MS_HYPERV))) {
+		pr_info("CPUHP discovery: unsupported platform; using ordinary identification and maps\n");
+		return;
+	}
+	admitted_discovery = requested_discovery;
+	if (admitted_discovery & DISC_MAPS) {
+		d = kvzalloc_obj(*d);
+		if (!d) {
+			admitted_discovery &= ~DISC_MAPS;
+			pr_info("CPUHP discovery: using ordinary maps\n");
+		} else {
+			d->verify = admitted_discovery & DISC_CHECK;
+			for_each_cpu(cpu, cpu_sibling_setup_mask)
+				peer_add(d, cpu);
+			rcu_assign_pointer(boot_peers, d);
+		}
+	}
+	WRITE_ONCE(x86_boot_id_active, !!(admitted_discovery & DISC_ID));
+}
+
+void __init x86_boot_discovery_arm(unsigned int cpu)
+{
+	struct x86_boot_identity *id = per_cpu_ptr(&boot_identity, cpu);
+
+	if (!x86_boot_id_active || id->issued || cpumask_test_cpu(cpu, &cpus_booted_once_mask))
+		return;
+	id->verify = admitted_discovery & DISC_CHECK;
+	id->issued = true;
+	/* Publish the initialized slot before any native sender can kick this AP. */
+	smp_store_release(&id->armed, true);
+}
+
+void __init x86_boot_discovery_end(void)
+{
+	struct boot_peer_index *d = rcu_dereference_protected(boot_peers, 1);
+	unsigned int cpu, armed = 0, captured = 0, early = 0, names = 0, bad = 0;
+	u64 queries = 0, conventional = 0, pre = 0;
+
+	if (!admitted_discovery)
+		return;
+	WRITE_ONCE(x86_boot_id_active, false);
+	RCU_INIT_POINTER(boot_peers, NULL);
+	for_each_online_cpu(cpu) {
+		struct x86_boot_identity *id = per_cpu_ptr(&boot_identity, cpu);
+
+		armed += id->issued;
+		captured += id->captured;
+		early += id->before_grant;
+		names += id->consumed;
+		bad += id->mismatch;
+		pre += id->early_queries;
+		queries += id->queries;
+		conventional += id->equivalent;
+	}
+	pr_info("CPUHP discovery: mode=%u armed=%u captured=%u before_grant=%u names=%u early_queries=%llu grouped_queries=%llu conventional_queries=%llu mismatches=%u\n",
+		admitted_discovery, armed, captured, early, names, pre, queries, conventional, bad);
+	if (d) {
+		pr_info("CPUHP peer index: targets=%u visits=%llu full_visits=%llu invalid=%u mismatches=%u\n",
+			d->indexed, d->visits, d->full, d->invalid, d->mismatches);
+		kvfree_rcu(d, rcu);
+	}
+}
+
+static const struct cpumask *index_peers(struct boot_peer_index *d, int cpu, bool has_smt)
+{
+	struct cpuinfo_x86 *c = &cpu_data(cpu), *o;
+	const struct cpumask *llc, *l2, *die, *pkg;
+	u32 key = peer_die(c);
+	int i;
+
+	if (!d || d->invalid || !peer_add(d, cpu))
+		return NULL;
+	pkg = peer_set(d, PK_PKG, c->topo.pkg_id);
+	die = peer_set(d, PK_DIE, key);
+	cpumask_copy(&d->smt, peer_set(d, PK_CORE, key ^ hash_32(c->topo.core_id, 32)));
+	if (c->topo.cu_id != 0xff)
+		cpumask_or(&d->smt, &d->smt, peer_set(d, PK_CU, key ^ hash_32(c->topo.cu_id, 32)));
+	llc = per_cpu_llc_id(cpu) == BAD_APICID ? cpumask_of(cpu) :
+		peer_set(d, PK_LLC, per_cpu_llc_id(cpu));
+	/* Stock match_l2c() falls back to match_smt() for an unknown L2 key. */
+	l2 = per_cpu_l2c_id(cpu) == BAD_APICID ? &d->smt : peer_set(d, PK_L2, per_cpu_l2c_id(cpu));
+	if (d->verify) {
+		for_each_cpu(i, cpu_sibling_setup_mask) {
+			o = &cpu_data(i);
+			if ((match_pkg(c, o) && !cpumask_test_cpu(i, pkg)) ||
+			    (match_die(c, o) && !cpumask_test_cpu(i, die)) ||
+			    (match_smt(c, o) && !cpumask_test_cpu(i, &d->smt)) ||
+			    (match_llc(c, o) && !cpumask_test_cpu(i, llc)) ||
+			    (match_l2c(c, o) && !cpumask_test_cpu(i, l2))) {
+				d->mismatches++;
+				d->invalid = true;
+				return NULL;
+			}
+		}
+	}
+	/* Hash collisions only add candidates; the original predicates are authoritative. */
+	if (has_smt) {
+		for_each_cpu(i, &d->smt) {
+			if (i == cpu || match_smt(c, &cpu_data(i)))
+				link_mask(topology_sibling_cpumask, cpu, i);
+		}
+	} else {
+		cpumask_set_cpu(cpu, topology_sibling_cpumask(cpu));
+	}
+	for_each_cpu(i, llc) {
+		if (i == cpu || match_llc(c, &cpu_data(i)))
+			link_mask(cpu_llc_shared_mask, cpu, i);
+	}
+	for_each_cpu(i, l2) {
+		if (i == cpu || match_l2c(c, &cpu_data(i)))
+			link_mask(cpu_l2c_shared_mask, cpu, i);
+	}
+	for_each_cpu(i, die) {
+		if (i == cpu || match_die(c, &cpu_data(i)))
+			link_mask(topology_die_cpumask, cpu, i);
+	}
+	d->indexed++;
+	d->visits += cpumask_weight(pkg) + cpumask_weight(llc) + cpumask_weight(l2) +
+		cpumask_weight(die) + (has_smt ? cpumask_weight(&d->smt) : 0);
+	d->full += (4ULL + has_smt) * d->nr;
+	return pkg;
+}
+#else
+static inline const struct cpumask *index_peers(struct boot_peer_index *d, int cpu, bool smt)
+{
+	return NULL;
+}
+#endif
+
+static void set_sibling_map(int cpu, struct boot_peer_index *d)
 {
 	bool has_smt = __max_threads_per_core > 1;
 	bool has_mp = has_smt || topology_num_cores_per_package() > 1;
 	struct cpuinfo_x86 *c = &cpu_data(cpu);
 	struct cpuinfo_x86 *o;
+	const struct cpumask *pkg;
 	int i, threads;
 
 	cpumask_set_cpu(cpu, cpu_sibling_setup_mask);
@@ -728,11 +997,13 @@ void set_cpu_sibling_map(int cpu)
 		return;
 	}
 
+	pkg = index_peers(d, cpu, has_smt);
+	if (pkg)
+		goto count_threads;
 	for_each_cpu(i, cpu_sibling_setup_mask) {
 		o = &cpu_data(i);
 
-		if (match_pkg(c, o) && !topology_same_node(c, o))
-			WARN_ON_ONCE(topology_num_nodes_per_package() == 1);
+		check_package_nodes(c, o);
 
 		if ((i == cpu) || (has_smt && match_smt(c, o)))
 			link_mask(topology_sibling_cpumask, cpu, i);
@@ -747,6 +1018,7 @@ void set_cpu_sibling_map(int cpu)
 			link_mask(topology_die_cpumask, cpu, i);
 	}
 
+count_threads:
 	threads = cpumask_weight(topology_sibling_cpumask(cpu));
 	if (threads > __max_smt_threads)
 		__max_smt_threads = threads;
@@ -758,9 +1030,11 @@ void set_cpu_sibling_map(int cpu)
 	 * This needs a separate iteration over the cpus because we rely on all
 	 * topology_sibling_cpumask links to be set-up.
 	 */
-	for_each_cpu(i, cpu_sibling_setup_mask) {
+	for_each_cpu(i, pkg ? pkg : cpu_sibling_setup_mask) {
 		o = &cpu_data(i);
 
+		if (pkg)
+			check_package_nodes(c, o);
 		if ((i == cpu) || (has_mp && match_pkg(c, o))) {
 			link_mask(topology_core_cpumask, cpu, i);
 
@@ -785,6 +1059,18 @@ void set_cpu_sibling_map(int cpu)
 				c->booted_cores = cpu_data(i).booted_cores;
 		}
 	}
+}
+
+void set_cpu_sibling_map(int cpu)
+{
+#ifdef HAVE_X86_BOOT_DISCOVERY
+	if (unlikely(rcu_access_pointer(boot_peers))) {
+		guard(rcu)();
+		set_sibling_map(cpu, rcu_dereference(boot_peers));
+		return;
+	}
+#endif
+	set_sibling_map(cpu, NULL);
 }
 
 /* maps the cpu to the sched domain representing multi-core */
@@ -1364,9 +1650,22 @@ static void recompute_smt_state(void)
 
 static void remove_siblinginfo(int cpu)
 {
+#ifdef HAVE_X86_BOOT_DISCOVERY
+	struct boot_peer_index *d;
+#endif
 	int sibling;
 	struct cpuinfo_x86 *c = &cpu_data(cpu);
 
+#ifdef HAVE_X86_BOOT_DISCOVERY
+	/* A rollback invalidates this boot-only append-only index. */
+	if (unlikely(rcu_access_pointer(boot_peers))) {
+		scoped_guard(rcu) {
+			d = rcu_dereference(boot_peers);
+			if (d)
+				d->invalid = true;
+		}
+	}
+#endif
 	for_each_cpu(sibling, topology_core_cpumask(cpu)) {
 		cpumask_clear_cpu(cpu, topology_core_cpumask(sibling));
 		/*/

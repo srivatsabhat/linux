@@ -25,6 +25,7 @@
 #include <asm/pgalloc.h>
 #include <asm/irq.h>
 #include <asm/cpuid/api.h>
+#include <asm/boot-discovery.h>
 #include <asm/delay.h>
 #include <asm/fixmap.h>
 #include <asm/apic.h>
@@ -46,6 +47,13 @@ void __init default_banner(void)
 }
 
 #ifdef CONFIG_PARAVIRT_XXL
+#ifdef HAVE_X86_BOOT_DISCOVERY
+bool __init x86_boot_native_cpuid(void)
+{
+	/* Compare in the TU supplying pv_ops' default (native_cpuid is inline). */
+	return pv_ops.cpu.cpuid == native_cpuid;
+}
+#endif
 unsigned long pv_native_save_fl(void);
 void pv_native_irq_disable(void);
 void pv_native_irq_enable(void);
