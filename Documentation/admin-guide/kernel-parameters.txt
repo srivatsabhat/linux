@@ -1034,6 +1034,14 @@ Kernel parameters
 			on every CPU online, such as boot, and resume from suspend.
 			Default: 10000
 
+	cpuhp.finish_clock=	[X86-64,EARLY] Time full ONLINE transactions
+			only during admitted cpuhp.ready=prep bring-up. hv-ref
+			uses the Hyper-V partition reference counter (100 ns);
+			no clock substitution. test-ticks is a coarse shared
+			tick for functional testing only. Default: disabled.
+			Enable cpuhp:cpuhp_finish_sample at boot to collect
+			per-target stamps, emitted after sched_init_smp().
+
 	cpuhp.parallel=
 			[SMP] Enable/disable parallel bringup of secondary CPUs
 			Format: <bool>
@@ -1062,6 +1070,15 @@ Kernel parameters
 			the experimental boot rather than retrying it.
 			Default: stock sweeps. No effect on runtime hotplug or
 			with cpuhp.parallel=0.
+
+	cpuhp.start_detail=	[X86-64,EARLY] With cpuhp.ready=prep and an
+			admitted cpuhp.finish_clock, sample AP startup on the
+			same clock. The first AP stamp is after RCU startup.
+			The final stamp is at online-idle entry. Combine with
+			the parent grant and idle notification timestamps.
+			Enable both cpuhp:cpuhp_finish_sample and
+			cpuhp:cpuhp_start_sample to collect the deferred dump.
+			Format: <bool>. Default: disabled.
 
 	crash_kexec_post_notifiers
 			Only jump to kdump kernel after running the panic

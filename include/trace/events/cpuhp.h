@@ -2,6 +2,28 @@
 #undef TRACE_SYSTEM
 #define TRACE_SYSTEM cpuhp
 
+#ifndef _TRACE_CPUHP_H
+#include <linux/cpuhp-start-timing.h>
+#include <linux/types.h>
+
+enum cpuhp_finish_edge {
+	FT_ENTER, FT_IRQ_LOCKED, FT_GRANT, FT_IDLE_NOTIFY, FT_IDLE_SEEN, FT_IRQ_UNLOCKED,
+	FT_WAKE, FT_RUN, FT_FIRST, FT_LAST, FT_ACK, FT_DONE,
+	/* Upper bounds on publication; neither is ordered against the AP's response. */
+	FT_GRANT_RET, FT_WAKE_RET, FT_NR,
+};
+
+struct cpuhp_finish_sample {
+	u64 ns[FT_NR];
+	unsigned int cpu, owner, attempts;
+	int owner_pid, ap_pid, first_step, result;
+	bool bad;
+	u64 start_ns[ST_NR];
+	unsigned int start_actor, start_seen;
+	bool start_bad;
+};
+#endif
+
 #if !defined(_TRACE_CPUHP_H) || defined(TRACE_HEADER_MULTI_READ)
 #define _TRACE_CPUHP_H
 
@@ -128,6 +150,60 @@ TRACE_EVENT(cpuhp_ready_stage,
 	TP_printk("target=%u begin=%u threads=%u buffers=%u workers=%u csd=%u",
 		  __entry->cpu, __entry->begin, __entry->threads, __entry->buffers,
 		  __entry->workers, __entry->csd)
+);
+
+/* Emitted after SMP initialization; the payload, not the trace timestamp, dates the handoffs. */
+TRACE_EVENT(cpuhp_finish_sample,
+	TP_PROTO(const struct cpuhp_finish_sample *s),
+	TP_ARGS(s),
+	TP_STRUCT__entry(
+		__field(unsigned int, cpu)
+		__field(unsigned int, owner)
+		__field(int, owner_pid)
+		__field(int, ap_pid)
+		__field(int, first_step)
+		__field(int, result)
+		__field(unsigned int, attempts)
+		__field(bool, bad)
+		__array(u64, ns, FT_NR)
+	),
+	TP_fast_assign(
+		__entry->cpu = s->cpu;
+		__entry->owner = s->owner;
+		__entry->owner_pid = s->owner_pid;
+		__entry->ap_pid = s->ap_pid;
+		__entry->first_step = s->first_step;
+		__entry->result = s->result;
+		__entry->attempts = s->attempts;
+		__entry->bad = s->bad;
+		memcpy(__entry->ns, s->ns, sizeof(__entry->ns));
+	),
+	TP_printk("target=%u owner=%u owner_pid=%d ap_pid=%d first=%d ret=%d attempts=%u bad=%u stamps=%s",
+		  __entry->cpu, __entry->owner, __entry->owner_pid, __entry->ap_pid,
+		  __entry->first_step, __entry->result, __entry->attempts, __entry->bad,
+		  __print_array(__entry->ns, FT_NR, sizeof(u64)))
+);
+
+TRACE_EVENT(cpuhp_start_sample,
+	TP_PROTO(const struct cpuhp_finish_sample *s),
+	TP_ARGS(s),
+	TP_STRUCT__entry(
+		__field(unsigned int, cpu)
+		__field(unsigned int, actor)
+		__field(unsigned int, count)
+		__field(bool, bad)
+		__array(u64, ns, ST_NR)
+	),
+	TP_fast_assign(
+		__entry->cpu = s->cpu;
+		__entry->actor = s->start_actor;
+		__entry->count = s->start_seen;
+		__entry->bad = s->start_bad;
+		memcpy(__entry->ns, s->start_ns, sizeof(__entry->ns));
+	),
+	TP_printk("target=%u actor=%u count=%u bad=%u stamps=%s",
+		  __entry->cpu, __entry->actor, __entry->count, __entry->bad,
+		  __print_array(__entry->ns, ST_NR, sizeof(u64)))
 );
 
 #endif

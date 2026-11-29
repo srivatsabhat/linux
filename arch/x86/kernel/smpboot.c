@@ -59,6 +59,7 @@
 #include <linux/overflow.h>
 #include <linux/stackprotector.h>
 #include <linux/cpuhotplug.h>
+#include <linux/cpuhp-start-timing.h>
 #include <linux/mc146818rtc.h>
 #include <linux/acpi.h>
 
@@ -167,7 +168,7 @@ static inline void smpboot_restore_warm_reset_vector(void)
 }
 
 /* Run the next set of setup steps for the upcoming CPU */
-static void ap_starting(void)
+static void ap_starting(struct cpuhp_finish_sample *sample)
 {
 	int cpuid = smp_processor_id();
 
@@ -185,15 +186,18 @@ static void ap_starting(void)
 	 * most boards.
 	 */
 	apic_ap_setup();
+	cpuhp_start_mark(sample, ST_APIC);
 
 	/* Save the processor parameters. */
 	identify_secondary_cpu(cpuid);
+	cpuhp_start_mark(sample, ST_IDENTIFIED);
 
 	/*
 	 * The topology information must be up to date before
 	 * notify_cpu_starting().
 	 */
 	set_cpu_sibling_map(cpuid);
+	cpuhp_start_mark(sample, ST_SIBLINGS);
 
 	ap_init_aperfmperf();
 
@@ -205,7 +209,9 @@ static void ap_starting(void)
 	 * This runs the AP through all the cpuhp states to its target
 	 * state CPUHP_ONLINE.
 	 */
+	cpuhp_start_mark(sample, ST_NOTIFY_BEGIN);
 	notify_cpu_starting(cpuid);
+	cpuhp_start_mark(sample, ST_NOTIFY_END);
 }
 
 static void ap_calibrate_delay(void)
@@ -228,6 +234,8 @@ static void ap_calibrate_delay(void)
  */
 static void notrace __noendbr start_secondary(void *unused)
 {
+	struct cpuhp_finish_sample *sample;
+
 	/*
 	 * Don't put *anything* except direct CPU state initialization
 	 * before cpu_init(), SMP booting is too fragile that we want to
@@ -275,12 +283,16 @@ static void notrace __noendbr start_secondary(void *unused)
 	cpu_init();
 	fpu__init_cpu();
 	rcutree_report_cpu_starting(raw_smp_processor_id());
+	sample = cpuhp_start_slot();
+	cpuhp_start_mark(sample, ST_RCU_READY);
 	x86_cpuinit.early_percpu_clock_init();
+	cpuhp_start_mark(sample, ST_EARLY_CLOCK);
 
-	ap_starting();
+	ap_starting(sample);
 
 	/* Check TSC synchronization with the control CPU. */
 	check_tsc_sync_target();
+	cpuhp_start_mark(sample, ST_TSC);
 
 	/*
 	 * Calibrate the delay loop after the TSC synchronization check.
@@ -288,8 +300,10 @@ static void notrace __noendbr start_secondary(void *unused)
 	 * across sockets.
 	 */
 	ap_calibrate_delay();
+	cpuhp_start_mark(sample, ST_DELAY);
 
 	speculative_store_bypass_ht_init();
+	cpuhp_start_mark(sample, ST_SSB);
 
 	/*
 	 * Lock vector_lock, set CPU online and bring the vector
@@ -301,12 +315,15 @@ static void notrace __noendbr start_secondary(void *unused)
 	set_cpu_online(smp_processor_id(), true);
 	lapic_online();
 	unlock_vector_lock();
+	cpuhp_start_mark(sample, ST_VECTORS);
 	x86_platform.nmi_init();
 
 	/* enable local interrupts */
 	local_irq_enable();
+	cpuhp_start_mark(sample, ST_IRQS_ON);
 
 	x86_cpuinit.setup_percpu_clockev();
+	cpuhp_start_mark(sample, ST_CLOCKEVENT);
 
 	wmb();
 	cpu_startup_entry(CPUHP_AP_ONLINE_IDLE);

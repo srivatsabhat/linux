@@ -14,6 +14,7 @@
 #include <linux/sched/smt.h>
 #include <linux/unistd.h>
 #include <linux/cpu.h>
+#include <linux/cpuhp-start-timing.h>
 #include <linux/oom.h>
 #include <linux/rcupdate.h>
 #include <linux/delay.h>
@@ -47,6 +48,10 @@
 #include "smpboot.h"
 #include "boot-prep.h"
 
+#if defined(HAVE_CPUHP_FINISH_TIMING) && defined(CONFIG_HYPERV)
+#include <asm/mshyperv.h>
+#endif
+
 /**
  * struct cpuhp_cpu_state - Per cpu hotplug state storage
  * @state:	The current cpu state
@@ -66,6 +71,7 @@
  * @ap_sync_state:	State for AP synchronization
  * @done_up:	Signal completion to the issuer of the task for cpu-up
  * @done_down:	Signal completion to the issuer of the task for cpu-down
+ * @sample:	Optional stamp storage for one full ready-boot transaction
  */
 struct cpuhp_cpu_state {
 	enum cpuhp_state	state;
@@ -87,12 +93,193 @@ struct cpuhp_cpu_state {
 #ifdef HAVE_CPUHP_BOOT_PREFETCH
 	struct boot_prep_assets *boot_assets;
 #endif
+#ifdef HAVE_CPUHP_FINISH_TIMING
+	struct cpuhp_finish_sample *sample;
+#endif
 #endif
 };
 
 static DEFINE_PER_CPU(struct cpuhp_cpu_state, cpuhp_state) = {
 	.fail = CPUHP_INVALID,
 };
+
+#ifdef HAVE_CPUHP_FINISH_TIMING
+static enum { FT_OFF, FT_HV, FT_TEST } finish_clock __ro_after_init;
+static struct cpuhp_finish_sample *finish_rows __initdata;
+static bool finish_failed __initdata;
+static bool start_detail __ro_after_init;
+
+static int __init start_detail_setup(char *arg)
+{
+	return arg ? kstrtobool(arg, &start_detail) : -EINVAL;
+}
+early_param("cpuhp.start_detail", start_detail_setup);
+
+static int __init finish_clock_setup(char *arg)
+{
+	if (arg && !strcmp(arg, "hv-ref"))
+		finish_clock = FT_HV;
+	else if (arg && !strcmp(arg, "test-ticks"))
+		finish_clock = FT_TEST;
+	else
+		return -EINVAL;
+	return 0;
+}
+early_param("cpuhp.finish_clock", finish_clock_setup);
+
+static void __init finish_alloc(void)
+{
+	if (!finish_clock) {
+		if (start_detail)
+			pr_warn("CPUHP startup: requires cpuhp.finish_clock\n");
+		return;
+	}
+#ifdef CONFIG_HYPERV
+	if (finish_clock == FT_HV && !(ms_hyperv.features & HV_MSR_TIME_REF_COUNT_AVAILABLE)) {
+#else
+	if (finish_clock == FT_HV) {
+#endif
+		pr_warn("CPUHP finish: partition reference clock unavailable\n");
+		return;
+	}
+	finish_rows = kcalloc(nr_cpu_ids, sizeof(*finish_rows), GFP_KERNEL);
+}
+
+static struct cpuhp_finish_sample *finish_slot(struct cpuhp_cpu_state *st)
+{
+	return READ_ONCE(st->sample);
+}
+
+static u64 finish_now(void)
+{
+#ifdef CONFIG_HYPERV
+	if (finish_clock == FT_HV)
+		return hv_read_reference_counter() * 100;
+#endif
+	/* A single shared tick for mechanism tests, not a latency clock. */
+	return get_jiffies_64() * TICK_NSEC;
+}
+
+/* Look up only after RCU is watching. Only a full, admitted boot target has a slot. */
+struct cpuhp_finish_sample *cpuhp_start_slot(void)
+{
+	if (unlikely(start_detail))
+		return finish_slot(this_cpu_ptr(&cpuhp_state));
+	return NULL;
+}
+
+void __cpuhp_start_mark(struct cpuhp_finish_sample *s, enum cpuhp_start_edge edge)
+{
+	unsigned int actor = raw_smp_processor_id();
+
+	s->start_ns[edge] = finish_now();
+	if (!s->start_seen)
+		s->start_actor = actor;
+	/* PF_IDLE is set only at cpu_startup_entry(), well after the first mark. */
+	if (s->start_seen != edge || s->cpu != actor || current != idle_thread_get(actor))
+		s->start_bad = true;
+	s->start_seen++;
+}
+
+static void finish_store(struct cpuhp_cpu_state *st, struct cpuhp_finish_sample *s,
+			 enum cpuhp_finish_edge e, u64 ns)
+{
+	unsigned int actor = raw_smp_processor_id();
+	bool ap = e == FT_RUN || e == FT_FIRST || e == FT_LAST || e == FT_ACK;
+
+	if (s->ns[e] || (ap && (actor != s->cpu || current != st->thread)) ||
+	    (e == FT_IDLE_NOTIFY && (actor != s->cpu || !is_idle_task(current))) ||
+	    (!ap && e != FT_IDLE_NOTIFY && (actor != s->owner || current->pid != s->owner_pid)))
+		WRITE_ONCE(s->bad, true);
+	s->ns[e] = ns;
+	if (e == FT_RUN)
+		s->ap_pid = current->pid;
+}
+
+static void __init finish_attach(struct cpuhp_cpu_state *st, unsigned int cpu)
+{
+	struct cpuhp_finish_sample *s;
+
+	if (!finish_rows)
+		return;
+	s = &finish_rows[cpu];
+	s->attempts++;
+	s->cpu = cpu;
+	s->owner = raw_smp_processor_id();
+	s->owner_pid = current->pid;
+	WRITE_ONCE(st->sample, s);
+}
+
+static void __init finish_detach(struct cpuhp_cpu_state *st, int result)
+{
+	struct cpuhp_finish_sample *s = finish_slot(st);
+
+	if (s) {
+		s->result = result;
+		if (result)
+			WRITE_ONCE(finish_failed, true);
+		WRITE_ONCE(st->sample, NULL);
+	}
+}
+
+static int __init finish_emit(void)
+{
+	unsigned int cpu, nr = 0;
+
+	if (!finish_rows)
+		return 0;
+	/* On error a late AP may still hold a slot. Do not copy or free it. */
+	if (finish_failed) {
+		pr_warn("CPUHP finish: failed transaction; withholding samples\n");
+		return 0;
+	}
+	for_each_possible_cpu(cpu) {
+		if (!finish_rows[cpu].attempts)
+			continue;
+		trace_cpuhp_finish_sample(&finish_rows[cpu]);
+		if (start_detail)
+			trace_cpuhp_start_sample(&finish_rows[cpu]);
+		nr++;
+	}
+	pr_info("CPUHP finish: clock=%s resolution_ns=%u targets=%u\n",
+		finish_clock == FT_HV ? "hv-ref" : "test-ticks",
+		finish_clock == FT_HV ? 100U : (unsigned int)TICK_NSEC, nr);
+	if (start_detail)
+		pr_info("CPUHP startup: edges=%u targets=%u\n", ST_NR, nr);
+	kfree(finish_rows);
+	return 0;
+}
+pure_initcall(finish_emit);
+#else
+static inline struct cpuhp_finish_sample *finish_slot(struct cpuhp_cpu_state *st) { return NULL; }
+static inline u64 finish_now(void) { return 0; }
+static inline void finish_store(struct cpuhp_cpu_state *st, struct cpuhp_finish_sample *s,
+				enum cpuhp_finish_edge e, u64 ns) { }
+static inline void finish_alloc(void) { }
+static inline void finish_attach(struct cpuhp_cpu_state *st, unsigned int cpu) { }
+static inline void finish_detach(struct cpuhp_cpu_state *st, int result) { }
+#endif
+
+static inline void finish_mark(struct cpuhp_cpu_state *st, enum cpuhp_finish_edge e)
+{
+	struct cpuhp_finish_sample *s = finish_slot(st);
+
+	if (unlikely(s))
+		finish_store(st, s, e, finish_now());
+}
+
+static inline void finish_first(struct cpuhp_cpu_state *st, enum cpuhp_state state, bool up)
+{
+	struct cpuhp_finish_sample *s;
+
+	if (!up || state <= CPUHP_AP_ONLINE_IDLE)
+		return;
+	s = finish_slot(st);
+	if (unlikely(s) && !s->ns[FT_FIRST]) {
+		s->first_step = state;
+		finish_store(st, s, FT_FIRST, finish_now());
+	}
+}
 
 #ifdef CONFIG_SMP
 cpumask_t cpus_booted_once_mask;
@@ -197,9 +384,12 @@ static int cpuhp_invoke_callback(unsigned int cpu, enum cpuhp_state state,
 		WARN_ON_ONCE(lastp && *lastp);
 		cb = bringup ? step->startup.single : step->teardown.single;
 
+		finish_first(st, state, bringup);
 		trace_cpuhp_enter(cpu, st->target, state, cb);
 		ret = cb(cpu);
 		trace_cpuhp_exit(cpu, st->state, state, ret);
+		if (state == CPUHP_AP_ACTIVE && bringup)
+			finish_mark(st, FT_LAST);
 		return ret;
 	}
 	cbm = bringup ? step->startup.multi : step->teardown.multi;
@@ -219,6 +409,7 @@ static int cpuhp_invoke_callback(unsigned int cpu, enum cpuhp_state state,
 		if (lastp && node == *lastp)
 			break;
 
+		finish_first(st, state, bringup);
 		trace_cpuhp_multi_enter(cpu, st->target, state, cbm, node);
 		ret = cbm(cpu, node);
 		trace_cpuhp_exit(cpu, st->state, state, ret);
@@ -324,8 +515,19 @@ static bool cpuhp_wait_for_sync_state(unsigned int cpu, enum cpuhp_sync_state st
 	sync = atomic_read(st);
 	while (1) {
 		if (sync == state) {
+			struct cpuhp_cpu_state *cs = per_cpu_ptr(&cpuhp_state, cpu);
+			struct cpuhp_finish_sample *s = state == SYNC_STATE_ALIVE ?
+							finish_slot(cs) : NULL;
+			u64 before = unlikely(s) ? finish_now() : 0;
+
 			if (!atomic_try_cmpxchg(st, &sync, next_state))
 				continue;
+			if (unlikely(s)) {
+				u64 after = finish_now();
+
+				finish_store(cs, s, FT_GRANT, before);
+				finish_store(cs, s, FT_GRANT_RET, after);
+			}
 			return true;
 		}
 
@@ -781,8 +983,10 @@ static bool cpuhp_kick_ap_nowait(struct cpuhp_cpu_state *st)
 	 * true. Paired with the mb() above in cpuhp_thread_fun()
 	 */
 	smp_mb();
+	finish_mark(st, FT_WAKE);
 	st->should_run = true;
 	wake_up_process(st->thread);
+	finish_mark(st, FT_WAKE_RET);
 	return true;
 }
 
@@ -815,6 +1019,7 @@ static int bringup_wait_for_ap_online(unsigned int cpu)
 
 	/* Wait for the CPU to reach CPUHP_AP_ONLINE_IDLE */
 	wait_for_ap_thread(st, true);
+	finish_mark(st, FT_IDLE_SEEN);
 	if (WARN_ON_ONCE((!cpu_online(cpu))))
 		return -ECANCELED;
 
@@ -852,7 +1057,9 @@ static int cpuhp_bringup_ap(unsigned int cpu)
 	 * setup the vector space for the cpu which comes online.
 	 * Prevent irq alloc/free across the bringup.
 	 */
+	finish_mark(st, FT_ENTER);
 	irq_lock_sparse();
+	finish_mark(st, FT_IRQ_LOCKED);
 
 	ret = cpuhp_bp_sync_alive(cpu);
 	if (ret)
@@ -863,11 +1070,14 @@ static int cpuhp_bringup_ap(unsigned int cpu)
 		goto out_unlock;
 
 	irq_unlock_sparse();
+	finish_mark(st, FT_IRQ_UNLOCKED);
 
 	if (st->target <= CPUHP_AP_ONLINE_IDLE)
 		return 0;
 
-	return cpuhp_kick_ap(cpu, st, st->target);
+	ret = cpuhp_kick_ap(cpu, st, st->target);
+	finish_mark(st, FT_DONE);
+	return ret;
 
 out_unlock:
 	irq_unlock_sparse();
@@ -1090,6 +1300,8 @@ static void cpuhp_thread_fun(unsigned int cpu)
 	 * that if we see ->should_run we also see the rest of the state.
 	 */
 	smp_mb();
+	if (st->state == CPUHP_AP_ONLINE_IDLE)
+		finish_mark(st, FT_RUN);
 
 	/*
 	 * The BP holds the hotplug lock, but we're now running on the AP,
@@ -1137,8 +1349,10 @@ end:
 	cpuhp_lock_release(bringup);
 	lockdep_release_cpus_lock();
 
-	if (!st->should_run)
+	if (!st->should_run) {
+		finish_mark(st, FT_ACK);
 		complete_ap_thread(st, bringup);
+	}
 }
 
 /*
@@ -1634,6 +1848,7 @@ void cpuhp_online_idle(enum cpuhp_state state)
 	if (state != CPUHP_AP_ONLINE_IDLE)
 		return;
 
+	cpuhp_start_mark(cpuhp_start_slot(), ST_IDLE_ENTRY);
 	cpuhp_ap_update_sync_state(SYNC_STATE_ONLINE);
 
 	/*
@@ -1643,6 +1858,7 @@ void cpuhp_online_idle(enum cpuhp_state state)
 	stop_machine_unpark(smp_processor_id());
 
 	st->state = CPUHP_AP_ONLINE_IDLE;
+	finish_mark(st, FT_IDLE_NOTIFY);
 	complete_ap_thread(st, true);
 }
 
@@ -1939,7 +2155,13 @@ struct boot_ready {
 static int __init boot_ready_up(unsigned int cpu, enum cpuhp_state goal)
 {
 	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
-	int ret = cpu_up(cpu, goal);
+	int ret;
+
+	if (goal == CPUHP_ONLINE)
+		finish_attach(st, cpu);
+	ret = cpu_up(cpu, goal);
+	if (goal == CPUHP_ONLINE)
+		finish_detach(st, ret);
 
 	if (ret) {
 		/* Unlike the stock sweep, another controller may be in cpu_up(). */
@@ -2377,6 +2599,8 @@ static bool __init cpuhp_ready_boot(unsigned int max_cpus)
 		ctx.cursor = get_boot_cpu_id();
 	}
 	init_completion(&ctx.done);
+	if (boot_ready_policy == BOOT_READY_PREP)
+		finish_alloc();
 	kthread_init_work(&ctx.work, boot_ready_finish);
 	if (cpuhp_smt_aware()) {
 		cpumask_and(&mask, cpu_present_mask, cpuhp_get_primary_thread_mask());
