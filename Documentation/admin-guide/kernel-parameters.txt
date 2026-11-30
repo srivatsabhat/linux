@@ -1058,6 +1058,16 @@ Kernel parameters
 			Default is enabled if CONFIG_HOTPLUG_PARALLEL=y. Otherwise
 			the parameter has no effect.
 
+	cpuhp.pipeline=	[X86-64,EARLY] With cpuhp.ready=prep, admit up to
+			four ready native AMD targets on SMT1/SMT2 to cpu_init() and FPU
+			setup. Park before RCU; retain ordinary ordered grants,
+			IRQ/vector publication, SMT updates and both SMT rounds.
+			The writer can service one prior target while private
+			allocations for the next burst run. The optional
+			cpuhp:cpuhp_pipeline_local event records causal
+			entry/exit sequence numbers, not elapsed time.
+			Format: <bool>. Default: disabled.
+
 	cpuhp.ready=	[X86-64,EARLY] Experimental boot-only split startup.
 			bp: after short kick bursts, finish already-ALIVE CPUs.
 			help: prepare native launch tickets under the BP's hotplug

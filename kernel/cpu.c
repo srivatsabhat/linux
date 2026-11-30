@@ -61,6 +61,11 @@
  * @state:	The current cpu state
  * @target:	The target state
  * @boot_assets:	Resources staged for this CPU's PREPARE callbacks, or NULL
+ * @local:	Optional trace record for AP-local startup before the ordered grant
+ * @local.actor:	CPU executing the local startup phase
+ * @local.enter:	Sequence number at entry to the local phase
+ * @local.exit:	Sequence number at the join before the ordered grant
+ * @local.sample:	Record the entry and exit when local tracing is enabled
  * @fail:	Current CPU hotplug callback state
  * @thread:	Pointer to the hotplug thread
  * @should_run:	Thread should execute
@@ -96,6 +101,10 @@ struct cpuhp_cpu_state {
 	struct completion	done_down;
 #ifdef HAVE_CPUHP_BOOT_PREFETCH
 	struct boot_prep_assets *boot_assets;
+	struct {
+		unsigned int actor, enter, exit;
+		bool sample;
+	} local;
 #endif
 #ifdef HAVE_CPUHP_FINISH_TIMING
 	struct cpuhp_finish_sample *sample;
@@ -488,7 +497,46 @@ enum cpuhp_sync_state {
 	SYNC_STATE_ALIVE,
 	SYNC_STATE_SHOULD_ONLINE,
 	SYNC_STATE_ONLINE,
+	SYNC_STATE_BOOT_LOCAL,
 };
+
+#ifdef HAVE_X86_BOOT_DISCOVERY
+bool cpuhp_boot_pipeline __read_mostly;
+static atomic_t boot_local_seq = ATOMIC_INIT(0);
+
+/* Both edges precede RCU. No tracepoint, allocation, or timekeeper here. */
+static noinstr void boot_local_wait(struct cpuhp_cpu_state *st)
+{
+	for (;;) {
+		int state = raw_atomic_read_acquire(&st->ap_sync_state);
+
+		if (state == SYNC_STATE_SHOULD_ONLINE)
+			return;
+		if (state == SYNC_STATE_BOOT_LOCAL) {
+			if (st->local.sample) {
+				st->local.actor = raw_smp_processor_id();
+				st->local.enter = raw_atomic_inc_return(&boot_local_seq);
+			}
+			return;
+		}
+		cpu_relax();
+	}
+}
+
+void noinstr cpuhp_boot_local_join(void)
+{
+	struct cpuhp_cpu_state *st = raw_cpu_ptr(&cpuhp_state);
+
+	if (raw_atomic_read(&st->ap_sync_state) != SYNC_STATE_BOOT_LOCAL)
+		return;
+	if (st->local.sample)
+		st->local.exit = raw_atomic_inc_return(&boot_local_seq);
+	raw_atomic_set_release(&st->ap_sync_state, SYNC_STATE_ALIVE);
+	/* No RCU, topology or vector publication until the ordinary grant. */
+	while (raw_atomic_read_acquire(&st->ap_sync_state) != SYNC_STATE_SHOULD_ONLINE)
+		cpu_relax();
+}
+#endif
 
 #ifdef CONFIG_HOTPLUG_CORE_SYNC
 /**
@@ -610,6 +658,10 @@ void cpuhp_ap_sync_alive(void)
 #ifdef HAVE_X86_BOOT_DISCOVERY
 	if (unlikely(READ_ONCE(x86_boot_id_active)))
 		x86_boot_capture_identity(st, SYNC_STATE_ALIVE);
+	if (unlikely(READ_ONCE(cpuhp_boot_pipeline))) {
+		boot_local_wait(raw_cpu_ptr(&cpuhp_state));
+		return;
+	}
 #endif
 	/* Wait for the control CPU to release it. */
 	while (atomic_read(st) != SYNC_STATE_SHOULD_ONLINE)
@@ -2119,6 +2171,14 @@ static int __init cpuhp_ready_setup(char *arg)
 }
 early_param("cpuhp.ready", cpuhp_ready_setup);
 
+static bool pipeline_requested __initdata;
+
+static int __init cpuhp_pipeline_setup(char *arg)
+{
+	return arg ? kstrtobool(arg, &pipeline_requested) : -EINVAL;
+}
+early_param("cpuhp.pipeline", cpuhp_pipeline_setup);
+
 struct boot_send {
 	struct work_struct work;
 	struct x86_boot_kick kick;
@@ -2157,6 +2217,8 @@ struct boot_ready {
 	struct boot_stage *stages;
 	struct boot_stage_stats staged;
 	unsigned int cursor;
+	unsigned int group[BOOT_READY_BURST], nr_group, groups, local_targets, max_width;
+	unsigned int early, direct_errors;
 	bool busy, no_worker;
 };
 
@@ -2345,6 +2407,80 @@ boot_stage_start(struct boot_ready *ctx, const struct cpumask *launches,
 	return rings;
 }
 
+/*
+ * Permit only native register/mm/FPU setup. All members must return to the
+ * pre-RCU gate before anyone can modify common CPU capabilities. No IRQ
+ * descriptors, topology maps or hotplug callbacks are touched at this gate.
+ */
+static void __init boot_local_start(struct boot_ready *ctx, struct cpumask *pending)
+{
+	unsigned int cpu;
+
+	ctx->nr_group = 0;
+	for_each_cpu(cpu, pending) {
+		struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+
+		if (atomic_read(&st->ap_sync_state) != SYNC_STATE_ALIVE)
+			continue;
+		if (cpu_hotplug_disabled || !cpu_present(cpu) || !cpu_bootable(cpu) ||
+		    st->state != CPUHP_BP_KICK_AP || st->fail != CPUHP_INVALID)
+			continue;
+		st->local.sample = trace_cpuhp_pipeline_local_enabled();
+		atomic_set_release(&st->ap_sync_state, SYNC_STATE_BOOT_LOCAL);
+		ctx->group[ctx->nr_group++] = cpu;
+		cpumask_clear_cpu(cpu, pending);
+		if (ctx->nr_group == BOOT_READY_BURST)
+			break;
+	}
+	if (ctx->nr_group) {
+		ctx->groups++;
+		ctx->local_targets += ctx->nr_group;
+		ctx->max_width = max(ctx->max_width, ctx->nr_group);
+	}
+}
+
+static void __init boot_local_join(struct boot_ready *ctx)
+{
+	unsigned int i;
+
+	for (i = 0; i < ctx->nr_group; i++) {
+		unsigned int cpu = ctx->group[i];
+		struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+		ktime_t end = ktime_add_ns(ktime_get(), 10ULL * NSEC_PER_SEC);
+
+		while (atomic_read_acquire(&st->ap_sync_state) != SYNC_STATE_ALIVE) {
+			if (ktime_after(ktime_get(), end))
+				panic("CPUHP pipeline: CPU%u did not finish native setup", cpu);
+			arch_cpuhp_sync_state_poll();
+			cond_resched();
+		}
+		if (st->local.sample)
+			trace_cpuhp_pipeline_local(cpu, st->local.actor, ctx->groups,
+						   ctx->nr_group, st->local.enter, st->local.exit);
+	}
+}
+
+/* Finish just one AP in this writer epoch; its ordinary SMT update follows unlock. */
+static void __init boot_pipeline_finish_locked(struct boot_ready *ctx, unsigned int cpu)
+{
+	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+	int ret;
+
+	lockdep_assert_cpus_held();
+	finish_attach(st, cpu);
+	ret = cpu_up_cpuslocked(cpu, 0, CPUHP_ONLINE);
+	finish_detach(st, ret);
+	if (ret) {
+		/* Do not retry an IPI to an AP parked with a live init_mm reference. */
+		if (atomic_read(&st->ap_sync_state) == SYNC_STATE_ALIVE)
+			panic("CPUHP pipeline: CPU%u lost its publication grant (%d)", cpu, ret);
+		if (can_rollback_cpu(st))
+			WARN_ON(cpuhp_invoke_callback_range(false, cpu, st, CPUHP_OFFLINE));
+		pr_warn("CPUHP pipeline: CPU%u finish failed (%d)\n", cpu, ret);
+		ctx->direct_errors++;
+	}
+}
+
 /* Return with no ticket in flight and no provisional KICK visible to CPUHP. */
 static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *launches,
 				     struct cpumask *pending, struct cpumask *retry,
@@ -2358,6 +2494,8 @@ static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *lau
 
 	cpu_maps_update_begin();
 	cpus_write_lock();
+	if (cpuhp_boot_pipeline)
+		boot_local_start(ctx, pending);
 	cpumask_and(&owners, cpu_online_mask, cpu_active_mask);
 	for_each_cpu(cpu, &owners)
 		if (cpu != bp && per_cpu(cpuhp_state, cpu).state != CPUHP_ONLINE)
@@ -2368,8 +2506,14 @@ static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *lau
 	/* Recheck readiness after four launches, not after one per sender. */
 	if (boot_ready_policy >= BOOT_READY_ROLL)
 		n = BOOT_READY_BURST;
-	if (ctx->stages)
+	if (ctx->stages && !cpumask_empty(launches))
 		rings = boot_stage_start(ctx, launches, &owners, n);
+	if (ctx->nr_group) {
+		/* The writer pins stage snapshots until consume/discard below. */
+		boot_local_join(ctx);
+		ctx->early += !cpumask_empty(launches);
+		boot_pipeline_finish_locked(ctx, ctx->group[0]);
+	}
 	cpumask_clear(&batch);
 	while (n-- && !cpumask_empty(launches)) {
 		struct cpuhp_cpu_state *st;
@@ -2457,6 +2601,17 @@ static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *lau
 	kfree(rings);
 	cpus_write_unlock();
 	arch_smt_update();
+	/*
+	 * Keep the map mutex until every locally initialized AP is committed.
+	 * Drop the writer for each SMT update, with no stage jobs outstanding.
+	 */
+	for (index = 1; index < ctx->nr_group; index++) {
+		ctx->early += !cpumask_empty(launches);
+		cpus_write_lock();
+		boot_pipeline_finish_locked(ctx, ctx->group[index]);
+		cpus_write_unlock();
+		arch_smt_update();
+	}
 	cpu_maps_update_done();
 }
 
@@ -2467,11 +2622,13 @@ static bool __init boot_ready_mask(struct boot_ready *ctx, const struct cpumask 
 	static struct cpumask senders __initdata;
 	unsigned int cpu, i, nr, early = 0, slow = 0, failed = 0, helped = ctx->helped;
 	unsigned int helper_errors = ctx->failures;
+	unsigned int prev_groups = ctx->groups, prev_local = ctx->local_targets;
 	unsigned long grace = jiffies;
 	u64 start = ktime_get_ns(), last_send = start;
 	unsigned int remote = 0;
 
 	memset(&ctx->staged, 0, sizeof(ctx->staged));
+	ctx->max_width = ctx->early = ctx->direct_errors = 0;
 	cpumask_clear(&launches);
 	cpumask_clear(&pending);
 	cpumask_clear(&retry);
@@ -2493,6 +2650,25 @@ static bool __init boot_ready_mask(struct boot_ready *ctx, const struct cpumask 
 		}
 	}
 	while (!cpumask_empty(&launches) || !cpumask_empty(&pending)) {
+		if (cpuhp_boot_pipeline) {
+			bool launching = !cpumask_empty(&launches);
+
+			boot_ready_launch(ctx, &launches, &pending, &retry, &senders, &last_send);
+			if (launching)
+				grace = jiffies + msecs_to_jiffies(2);
+			if (!ctx->nr_group && !launching && !cpumask_empty(&pending)) {
+				if (time_before(jiffies, grace)) {
+					usleep_range(50, 100);
+				} else {
+					cpu = cpumask_first(&pending);
+					cpumask_clear_cpu(cpu, &pending);
+					slow++;
+					if (boot_ready_up(cpu, CPUHP_ONLINE))
+						failed++;
+				}
+			}
+			continue;
+		}
 		if (ctx->tx && !cpumask_empty(&launches)) {
 			boot_ready_launch(ctx, &launches, &pending, &retry, &senders, &last_send);
 			grace = jiffies + msecs_to_jiffies(2);
@@ -2546,6 +2722,13 @@ static bool __init boot_ready_mask(struct boot_ready *ctx, const struct cpumask 
 	for_each_cpu(cpu, &retry)
 		if (boot_ready_up(cpu, CPUHP_ONLINE))
 			failed++;
+	if (cpuhp_boot_pipeline && nr) {
+		early += ctx->early;
+		failed += ctx->direct_errors;
+		pr_info("CPUHP pipeline: targets=%u local=%u groups=%u max_width=%u slow=%u\n",
+			nr, ctx->local_targets - prev_local, ctx->groups - prev_groups,
+			ctx->max_width, slow);
+	}
 	if (nr)
 		pr_info("CPUHP ready: %s targets=%u before_last_kick=%u helper_finishes=%u slow=%u failures=%u\n",
 			boot_ready_policy == BOOT_READY_BP ? "bp" : "ready", nr, early,
@@ -2611,6 +2794,10 @@ static bool __init cpuhp_ready_boot(unsigned int max_cpus)
 	if (boot_ready_policy == BOOT_READY_PREP) {
 		finish_alloc();
 		x86_boot_discovery_begin();
+		if (pipeline_requested && x86_boot_can_pipeline())
+			WRITE_ONCE(cpuhp_boot_pipeline, true);
+		else if (pipeline_requested)
+			pr_info("CPUHP pipeline: unsupported native setup; retaining prep\n");
 	}
 	kthread_init_work(&ctx.work, boot_ready_finish);
 	if (cpuhp_smt_aware()) {
@@ -2627,6 +2814,7 @@ static bool __init cpuhp_ready_boot(unsigned int max_cpus)
 		boot_ready_mask(&ctx, cpu_present_mask, max_cpus);
 	}
 done:
+	WRITE_ONCE(cpuhp_boot_pipeline, false);
 	if (ctx.worker)
 		kthread_destroy_worker(ctx.worker);
 	if (ctx.send_wq)

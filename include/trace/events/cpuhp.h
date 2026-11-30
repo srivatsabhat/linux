@@ -152,6 +152,32 @@ TRACE_EVENT(cpuhp_ready_stage,
 		  __entry->workers, __entry->csd)
 );
 
+/* BP snapshot: the AP sequence brackets only cpu_init() and FPU setup. */
+TRACE_EVENT(cpuhp_pipeline_local,
+	TP_PROTO(unsigned int cpu, unsigned int actor, unsigned int group,
+		 unsigned int width, unsigned int enter, unsigned int exit),
+	TP_ARGS(cpu, actor, group, width, enter, exit),
+	TP_STRUCT__entry(
+		__field(unsigned int, cpu)
+		__field(unsigned int, actor)
+		__field(unsigned int, group)
+		__field(unsigned int, width)
+		__field(unsigned int, enter)
+		__field(unsigned int, exit)
+	),
+	TP_fast_assign(
+		__entry->cpu = cpu;
+		__entry->actor = actor;
+		__entry->group = group;
+		__entry->width = width;
+		__entry->enter = enter;
+		__entry->exit = exit;
+	),
+	TP_printk("target=%u actor=%u group=%u width=%u enter=%u exit=%u",
+		  __entry->cpu, __entry->actor, __entry->group, __entry->width,
+		  __entry->enter, __entry->exit)
+);
+
 /* Emitted after SMP initialization; the payload, not the trace timestamp, dates the handoffs. */
 TRACE_EVENT(cpuhp_finish_sample,
 	TP_PROTO(const struct cpuhp_finish_sample *s),

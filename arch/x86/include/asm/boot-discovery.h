@@ -15,6 +15,9 @@ struct x86_boot_identity {
 	defined(CONFIG_HOTPLUG_CPU) && defined(CONFIG_HOTPLUG_CORE_SYNC_FULL)
 #define HAVE_X86_BOOT_DISCOVERY
 extern bool x86_boot_id_active;
+extern bool cpuhp_boot_pipeline;
+bool x86_boot_can_pipeline(void);
+void cpuhp_boot_local_join(void);
 void x86_boot_capture_identity(atomic_t *sync, int alive);
 struct x86_boot_identity *x86_boot_identity_for(struct cpuinfo_x86 *c);
 void x86_boot_scattered(struct cpuinfo_x86 *c, struct x86_boot_identity *id);

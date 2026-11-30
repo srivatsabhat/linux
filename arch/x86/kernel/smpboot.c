@@ -288,6 +288,10 @@ static void notrace __noendbr start_secondary(void *unused)
 
 	cpu_init();
 	fpu__init_cpu();
+#ifdef HAVE_X86_BOOT_DISCOVERY
+	if (unlikely(READ_ONCE(cpuhp_boot_pipeline)))
+		cpuhp_boot_local_join();
+#endif
 	rcutree_report_cpu_starting(raw_smp_processor_id());
 	sample = cpuhp_start_slot();
 	cpuhp_start_mark(sample, ST_RCU_READY);
@@ -738,6 +742,19 @@ static unsigned int requested_discovery __initdata;
 static unsigned int admitted_discovery __initdata;
 bool x86_boot_id_active __read_mostly;
 static DEFINE_PER_CPU(struct x86_boot_identity, boot_identity);
+
+bool __init x86_boot_can_pipeline(void)
+{
+	if (__max_threads_per_core != 1 &&
+	    (__max_threads_per_core != 2 || !IS_ENABLED(CONFIG_HOTPLUG_SMT)))
+		return false;
+	return boot_cpu_data.x86_vendor == X86_VENDOR_AMD && x86_boot_native_cpuid() &&
+		(hypervisor_is_type(X86_HYPER_NATIVE) || hypervisor_is_type(X86_HYPER_MS_HYPERV)) &&
+		!IS_ENABLED(CONFIG_KGDB) && !is_uv_system() &&
+		!boot_cpu_has(X86_FEATURE_XENPV) && !cc_platform_has(CC_ATTR_GUEST_MEM_ENCRYPT) &&
+		x86_cpuinit.early_percpu_clock_init == x86_init_noop &&
+		x86_boot_has_parallel_senders();
+}
 
 static int __init parse_discovery(char *arg)
 {
