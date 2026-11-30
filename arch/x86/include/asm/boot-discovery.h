@@ -17,6 +17,7 @@ struct x86_boot_identity {
 extern bool x86_boot_id_active;
 extern bool cpuhp_boot_pipeline;
 bool x86_boot_can_pipeline(void);
+bool x86_boot_can_mix_threads(void);
 void cpuhp_boot_local_join(void);
 void x86_boot_capture_identity(atomic_t *sync, int alive);
 struct x86_boot_identity *x86_boot_identity_for(struct cpuinfo_x86 *c);

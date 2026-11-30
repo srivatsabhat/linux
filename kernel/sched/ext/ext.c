@@ -3746,6 +3746,19 @@ static void handle_hotplug(struct rq *rq, bool online)
 			 online ? "online" : "offline");
 }
 
+#ifdef CONFIG_HOTPLUG_PARALLEL
+bool __init scx_can_parallelize_boot_activation(void)
+{
+	/*
+	 * The boot coordinator holds cpus_write_lock() until the row joins.
+	 * With no root, handle_hotplug() only advances the atomic sequence.
+	 * A root can receive hotplug callbacks before scx_enabled() is true.
+	 */
+	lockdep_assert_cpus_held();
+	return !scx_root_protected();
+}
+#endif
+
 void scx_rq_activate(struct rq *rq)
 {
 	handle_hotplug(rq, true);

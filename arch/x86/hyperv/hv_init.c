@@ -487,8 +487,8 @@ void __init hyperv_init(void)
 			goto free_vp_assist_page;
 	}
 
-	cpuhp = cpuhp_setup_state(CPUHP_AP_HYPERV_ONLINE, "x86/hyperv_init:online",
-				  hv_cpu_init, hv_cpu_die);
+	cpuhp = cpuhp_setup_state_boot(CPUHP_AP_HYPERV_ONLINE, "x86/hyperv_init:online", true,
+				       hv_cpu_init, hv_cpu_die, CPUHP_BULK_ORDERED);
 	if (cpuhp < 0)
 		goto free_ghcb_page;
 

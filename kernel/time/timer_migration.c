@@ -1540,15 +1540,13 @@ static int tmigr_clear_cpu_available(unsigned int cpu)
 	return 0;
 }
 
-static int __tmigr_set_cpu_available(unsigned int cpu)
+static int tmigr_activate_available_cpu(unsigned int cpu)
 {
 	struct tmigr_cpu *tmc = this_cpu_ptr(&tmigr_cpu);
 
 	/* Check whether CPU data was successfully initialized */
 	if (WARN_ON_ONCE(!tmc->tmgroup))
 		return -EINVAL;
-
-	guard(mutex)(&tmigr_available_mutex);
 
 	cpumask_set_cpu(cpu, tmigr_available_cpumask);
 	scoped_guard(raw_spinlock_irq, &tmc->lock) {
@@ -1563,12 +1561,30 @@ static int __tmigr_set_cpu_available(unsigned int cpu)
 	return 0;
 }
 
+static int __tmigr_set_cpu_available(unsigned int cpu)
+{
+	guard(mutex)(&tmigr_available_mutex);
+	return tmigr_activate_available_cpu(cpu);
+}
+
 static int tmigr_set_cpu_available(unsigned int cpu)
 {
 	if (tmigr_is_isolated(cpu))
 		return 0;
 
 	return __tmigr_set_cpu_available(cpu);
+}
+
+static int tmigr_boot_cpu_available(unsigned int cpu)
+{
+	/*
+	 * CPUHP write exclusion pins the hierarchy and excludes cpuset changes.
+	 * This row only adds bits; the target lock and group cmpxchg still
+	 * serialize activation against tick idle/active transitions.
+	 */
+	if (cpuhp_in_boot_cohort(cpu) && !static_branch_unlikely(&tmigr_exclude_isolated))
+		return tmigr_activate_available_cpu(cpu);
+	return tmigr_set_cpu_available(cpu);
 }
 
 static void tmigr_cpu_isolate(struct work_struct *ignored)
@@ -2112,6 +2128,7 @@ static int __init tmigr_init(void)
 	unsigned int cpulvl, nodelvl, cpus_per_node;
 	unsigned int nnodes = num_possible_nodes();
 	unsigned int ncpus = num_possible_cpus();
+	bool cohort = cpuhp_boot_starting_requested();
 	int ret = -ENOMEM;
 
 	BUILD_BUG_ON_NOT_POWER_OF_2(TMIGR_CHILDREN_PER_GROUP);
@@ -2161,13 +2178,15 @@ static int __init tmigr_init(void)
 		tmigr_hierarchy_levels, TMIGR_CHILDREN_PER_GROUP,
 		tmigr_crossnode_level);
 
-	ret = cpuhp_setup_state(CPUHP_TMIGR_PREPARE, "tmigr:prepare",
-				tmigr_cpu_prepare, NULL);
+	ret = cpuhp_setup_state_boot(CPUHP_TMIGR_PREPARE, "tmigr:prepare", true,
+				     tmigr_cpu_prepare, NULL, CPUHP_BULK_ORDERED);
 	if (ret)
 		goto err;
 
-	ret = cpuhp_setup_state(CPUHP_AP_TMIGR_ONLINE, "tmigr:online",
-				tmigr_set_cpu_available, tmigr_clear_cpu_available);
+	ret = cpuhp_setup_state_boot(CPUHP_AP_TMIGR_ONLINE, "tmigr:online", true,
+				     cohort ? tmigr_boot_cpu_available : tmigr_set_cpu_available,
+				     tmigr_clear_cpu_available,
+				     cohort ? CPUHP_BULK_PARALLEL : CPUHP_BULK_ORDERED);
 	if (ret)
 		goto err;
 

@@ -6702,6 +6702,8 @@ static __initconst const struct x86_pmu core_pmu = {
 	 * it properly.
 	 */
 	.cpu_prepare		= intel_pmu_cpu_prepare,
+	.cpu_prepare_parallel	= true,
+	.cpu_starting_pmu_tail	= true,
 	.cpu_starting		= intel_pmu_cpu_starting,
 	.cpu_dying		= intel_pmu_cpu_dying,
 	.cpu_dead		= intel_pmu_cpu_dead,
@@ -6749,6 +6751,8 @@ static __initconst const struct x86_pmu intel_pmu = {
 	.events_sysfs_show	= intel_event_sysfs_show,
 
 	.cpu_prepare		= intel_pmu_cpu_prepare,
+	.cpu_prepare_parallel	= true,
+	.cpu_starting_pmu_tail	= true,
 	.cpu_starting		= intel_pmu_cpu_starting,
 	.cpu_dying		= intel_pmu_cpu_dying,
 	.cpu_dead		= intel_pmu_cpu_dead,

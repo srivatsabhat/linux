@@ -2572,9 +2572,18 @@ int hrtimers_cpu_starting(unsigned int cpu)
 	cpu_base->expires_next = KTIME_MAX;
 	cpu_base->softirq_expires_next = KTIME_MAX;
 	cpu_base->softirq_activated = false;
-	cpu_base->online = true;
+	if (!cpuhp_in_starting_prefix(cpu))
+		cpu_base->online = true;
 	return 0;
 }
+
+#ifdef CONFIG_HOTPLUG_PARALLEL
+void hrtimers_commit_starting_prefix(unsigned int cpu)
+{
+	/* Do not expose the base to remote enqueue until normal STARTING. */
+	this_cpu_ptr(&hrtimer_bases)->online = true;
+}
+#endif
 
 #ifdef CONFIG_HOTPLUG_CPU
 

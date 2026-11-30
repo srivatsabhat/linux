@@ -601,6 +601,11 @@ static int amd_pmu_cpu_prepare(int cpu)
 	return -ENOMEM;
 }
 
+static void amd_pmu_cpu_starting_local(int cpu)
+{
+	per_cpu(cpu_hw_events, cpu).perf_ctr_virt_mask = AMD64_EVENTSEL_HOSTONLY;
+}
+
 static void amd_pmu_cpu_starting(int cpu)
 {
 	struct cpu_hw_events *cpuc = &per_cpu(cpu_hw_events, cpu);
@@ -608,7 +613,6 @@ static void amd_pmu_cpu_starting(int cpu)
 	struct amd_nb *nb;
 	int i, nb_id;
 
-	cpuc->perf_ctr_virt_mask = AMD64_EVENTSEL_HOSTONLY;
 	amd_pmu_cpu_reset(cpu);
 
 	if (!x86_pmu.amd_nb_constraints)
@@ -1347,6 +1351,8 @@ static __initconst const struct x86_pmu amd_pmu = {
 	.events_sysfs_show	= amd_event_sysfs_show,
 
 	.cpu_prepare		= amd_pmu_cpu_prepare,
+	.cpu_prepare_parallel	= true,
+	.cpu_starting_local	= amd_pmu_cpu_starting_local,
 	.cpu_starting		= amd_pmu_cpu_starting,
 	.cpu_dead		= amd_pmu_cpu_dead,
 

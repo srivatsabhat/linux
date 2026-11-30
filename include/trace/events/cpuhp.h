@@ -29,6 +29,64 @@ struct cpuhp_finish_sample {
 
 #include <linux/tracepoint.h>
 
+TRACE_EVENT(cpuhp_smp_init,
+	TP_PROTO(bool start),
+	TP_ARGS(start),
+	TP_STRUCT__entry(__field(bool, start)),
+	TP_fast_assign(__entry->start = start;),
+	TP_printk("phase: %s", __entry->start ? "start" : "done")
+);
+
+TRACE_EVENT(cpuhp_combined,
+	TP_PROTO(unsigned int cpu, unsigned int group, int step, unsigned int edge,
+		 unsigned int seq),
+	TP_ARGS(cpu, group, step, edge, seq),
+	TP_STRUCT__entry(
+		__field(unsigned int, cpu)
+		__field(unsigned int, group)
+		__field(int, step)
+		__field(unsigned int, edge)
+		__field(unsigned int, seq)
+	),
+	TP_fast_assign(
+		__entry->cpu = cpu;
+		__entry->group = group;
+		__entry->step = step;
+		__entry->edge = edge;
+		__entry->seq = seq;
+	),
+	TP_printk("target=%u group=%u step=%d edge=%u seq=%u",
+		  __entry->cpu, __entry->group, __entry->step, __entry->edge, __entry->seq)
+);
+
+/* Deferred by the BP after ONLINE_IDLE: the AP need not have a live trace buffer. */
+TRACE_EVENT(cpuhp_combined_prefix,
+	TP_PROTO(unsigned int cpu, unsigned int actor, unsigned int group, int step,
+		 unsigned int enter, unsigned int exit, unsigned int commit),
+	TP_ARGS(cpu, actor, group, step, enter, exit, commit),
+	TP_STRUCT__entry(
+		__field(unsigned int, cpu)
+		__field(unsigned int, actor)
+		__field(unsigned int, group)
+		__field(int, step)
+		__field(unsigned int, enter)
+		__field(unsigned int, exit)
+		__field(unsigned int, commit)
+	),
+	TP_fast_assign(
+		__entry->cpu = cpu;
+		__entry->actor = actor;
+		__entry->group = group;
+		__entry->step = step;
+		__entry->enter = enter;
+		__entry->exit = exit;
+		__entry->commit = commit;
+	),
+	TP_printk("target=%u actor=%u group=%u step=%d enter=%u exit=%u commit=%u",
+		  __entry->cpu, __entry->actor, __entry->group, __entry->step,
+		  __entry->enter, __entry->exit, __entry->commit)
+);
+
 TRACE_EVENT(cpuhp_enter,
 
 	TP_PROTO(unsigned int cpu,

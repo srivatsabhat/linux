@@ -32,6 +32,7 @@
 #endif
 
 #include <trace/events/ipi.h>
+#include <trace/events/cpuhp.h>
 #define CREATE_TRACE_POINTS
 #include <trace/events/csd.h>
 #undef CREATE_TRACE_POINTS
@@ -1173,6 +1174,7 @@ void __init smp_init(void)
 	u64 start = boot_wall ? boot_wall_now() : 0;
 	int num_nodes, num_cpus;
 
+	trace_cpuhp_smp_init(true);
 	idle_threads_init();
 	cpuhp_threads_init();
 
@@ -1187,6 +1189,7 @@ void __init smp_init(void)
 
 	/* Any cleanup work */
 	smp_cpus_done(setup_max_cpus);
+	trace_cpuhp_smp_init(false);
 	if (boot_wall) {
 		u64 end = boot_wall_now();
 

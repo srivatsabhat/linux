@@ -2319,8 +2319,8 @@ void __init page_writeback_init(void)
 {
 	BUG_ON(wb_domain_init(&global_wb_domain, GFP_KERNEL));
 
-	cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "mm/writeback:online",
-			  page_writeback_cpu_online, NULL);
+	cpuhp_setup_state_boot(CPUHP_AP_ONLINE_DYN, "mm/writeback:online", true,
+			       page_writeback_cpu_online, NULL, CPUHP_BULK_ONCE);
 	cpuhp_setup_state(CPUHP_MM_WRITEBACK_DEAD, "mm/writeback:dead", NULL,
 			  page_writeback_cpu_online);
 #ifdef CONFIG_SYSCTL

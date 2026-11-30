@@ -8724,6 +8724,22 @@ static inline void sched_smt_present_dec(int cpu)
 		static_branch_dec_cpuslocked(&sched_smt_present);
 }
 
+#ifdef CONFIG_HOTPLUG_PARALLEL
+bool __init sched_prepare_boot_activation(const struct cpumask *cpus)
+{
+	unsigned int cpu;
+
+	if (sched_smp_initialized || !scx_can_parallelize_boot_activation())
+		return false;
+
+	/* Topology and the online mask are fixed until the activation row joins. */
+	for_each_cpu(cpu, cpus)
+		sched_smt_present_inc(cpu);
+	sched_init_granularity();
+	return true;
+}
+#endif
+
 int sched_cpu_activate(unsigned int cpu)
 {
 	struct rq *rq = cpu_rq(cpu);
@@ -8737,7 +8753,8 @@ int sched_cpu_activate(unsigned int cpu)
 	/*
 	 * When going up, increment the number of cores with SMT present.
 	 */
-	sched_smt_present_inc(cpu);
+	if (!cpuhp_in_boot_activation(cpu))
+		sched_smt_present_inc(cpu);
 	set_cpu_active(cpu, true);
 
 	if (sched_smp_initialized) {
@@ -8833,11 +8850,25 @@ static void sched_rq_cpu_starting(unsigned int cpu)
 
 int sched_cpu_starting(unsigned int cpu)
 {
+	if (cpuhp_in_starting_prefix(cpu)) {
+		cpu_rq(cpu)->calc_load_update = READ_ONCE(calc_load_update);
+		return 0;
+	}
 	sched_core_cpu_starting(cpu);
 	sched_rq_cpu_starting(cpu);
 	sched_tick_start(cpu);
 	return 0;
 }
+
+#ifdef CONFIG_HOTPLUG_PARALLEL
+void sched_commit_starting_prefix(unsigned int cpu)
+{
+	/* SMT links now exist. Keep the shared interval and tick setup ordered. */
+	sched_core_cpu_starting(cpu);
+	update_max_interval();
+	sched_tick_start(cpu);
+}
+#endif
 
 #ifdef CONFIG_HOTPLUG_CPU
 

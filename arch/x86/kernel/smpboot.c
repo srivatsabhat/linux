@@ -756,6 +756,11 @@ bool __init x86_boot_can_pipeline(void)
 		x86_boot_has_parallel_senders();
 }
 
+bool __init x86_boot_can_mix_threads(void)
+{
+	return microcode_ap_loader_inactive();
+}
+
 static int __init parse_discovery(char *arg)
 {
 	if (!arg)

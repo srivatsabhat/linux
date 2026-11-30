@@ -1058,6 +1058,21 @@ Kernel parameters
 			Default is enabled if CONFIG_HOTPLUG_PARALLEL=y. Otherwise
 			the parameter has no effect.
 
+	cpuhp.combined=	[X86-64,EARLY] With cpuhp.ready=prep and cpuhp.pipeline=1,
+			let the number of online staging owners determine launch
+			width; allow all ready targets into native private setup.
+			On admitted SMT2 systems with inactive early microcode
+			loading, admit each sibling after its own primary is fully
+			online. Preserve maxcpus selection. Run registered private
+			STARTING prefixes and independent ONLINE callbacks across
+			targets, coalescing mask-wide updates. Default: disabled.
+
+	cpuhp.smp_clock=	[SMP,EARLY] Time the smp_init body on the boot CPU,
+			from before idle-thread creation through smp_cpus_done().
+			hv-ref: Hyper-V partition reference counter (100 ns).
+			test-mono: monotonic clock for mechanism tests only.
+			No per-CPU tracing needed. Default: disabled.
+
 	cpuhp.pipeline=	[X86-64,EARLY] With cpuhp.ready=prep, admit up to
 			four ready native AMD targets on SMT1/SMT2 to cpu_init() and FPU
 			setup. Park before RCU; retain ordinary ordered grants,

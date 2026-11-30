@@ -460,6 +460,9 @@ static struct workqueue_attrs *unbound_wq_update_pwq_attrs_buf;
 
 static DEFINE_MUTEX(wq_pool_mutex);	/* protects pools and workqueues list */
 static DEFINE_MUTEX(wq_pool_attach_mutex); /* protects worker attach/detach */
+#ifdef CONFIG_HOTPLUG_PARALLEL
+static const struct cpumask *wq_boot_rebind_mask;
+#endif
 static DEFINE_RAW_SPINLOCK(wq_mayday_lock);	/* protects wq->maydays list */
 /* wait for manager to go away */
 static struct rcuwait manager_wait = __RCUWAIT_INITIALIZER(manager_wait);
@@ -7048,6 +7051,32 @@ int workqueue_online_cpu(unsigned int cpu)
 	struct workqueue_struct *wq;
 	int bkt;
 
+#ifdef CONFIG_HOTPLUG_PARALLEL
+	/* Acquire the coordinator's immutable pool-membership snapshot. */
+	const struct cpumask *cohort = smp_load_acquire(&wq_boot_rebind_mask);
+
+	if (cohort) {
+		if (WARN_ON_ONCE(!cpuhp_in_boot_cohort(cpu) ||
+				 !cpumask_test_cpu(cpu, cohort) || cpu != raw_smp_processor_id()))
+			return -EINVAL;
+		/*
+		 * Both real mutexes stay with the coordinator until every target
+		 * joins. Only this target mutates its bound pools and workers.
+		 */
+#ifdef CONFIG_LOCKDEP
+		lock_map_acquire(&wq_pool_mutex.dep_map);
+		lock_map_acquire(&wq_pool_attach_mutex.dep_map);
+#endif
+		for_each_cpu_worker_pool(pool, cpu)
+			rebind_workers(pool);
+#ifdef CONFIG_LOCKDEP
+		lock_map_release(&wq_pool_attach_mutex.dep_map);
+		lock_map_release(&wq_pool_mutex.dep_map);
+#endif
+		return 0;
+	}
+#endif
+
 	mutex_lock(&wq_pool_mutex);
 
 	cpumask_set_cpu(cpu, wq_online_cpumask);
@@ -7085,6 +7114,40 @@ out_unlock:
 	mutex_unlock(&wq_pool_mutex);
 	return 0;
 }
+
+#ifdef CONFIG_HOTPLUG_PARALLEL
+bool __init workqueue_boot_cohort_begin(const struct cpumask *cpus)
+{
+	mutex_lock(&wq_pool_mutex);
+	if (wq_topo_initialized) {
+		mutex_unlock(&wq_pool_mutex);
+		return false;
+	}
+	mutex_lock(&wq_pool_attach_mutex);
+	cpumask_or(wq_online_cpumask, wq_online_cpumask, cpus);
+	/* Publish membership before any target enters rebind_workers(). */
+	smp_store_release(&wq_boot_rebind_mask, cpus);
+	return true;
+}
+
+void __init workqueue_boot_cohort_done(const struct cpumask *cpus)
+{
+	struct worker_pool *pool;
+	int bkt;
+
+	lockdep_assert_held(&wq_pool_mutex);
+	lockdep_assert_held(&wq_pool_attach_mutex);
+	hash_for_each(unbound_pool_hash, bkt, pool, hash_node) {
+		unsigned int cpu = cpumask_first_and(pool->attrs->cpumask, cpus);
+
+		if (cpu < nr_cpu_ids)
+			restore_unbound_workers_cpumask(pool, cpu);
+	}
+	WRITE_ONCE(wq_boot_rebind_mask, NULL);
+	mutex_unlock(&wq_pool_attach_mutex);
+	mutex_unlock(&wq_pool_mutex);
+}
+#endif
 
 int workqueue_offline_cpu(unsigned int cpu)
 {

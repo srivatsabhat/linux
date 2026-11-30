@@ -40,6 +40,7 @@
 #include <linux/parser.h>
 #include <linux/workqueue.h>
 #include <linux/ring_buffer.h>
+#include <linux/context_tracking.h>
 
 #include <trace/events/power.h>
 #define CREATE_TRACE_POINTS
@@ -56,11 +57,28 @@
 #include <asm/mshyperv.h>
 #endif
 
+#ifdef HAVE_X86_BOOT_DISCOVERY
+struct combined_prefix_sample {
+	unsigned int actor;
+	struct {
+		unsigned int enter, exit, commit;
+	} step[CPUHP_AP_ONLINE - CPUHP_AP_IDLE_DEAD];
+};
+#endif
+
 /**
  * struct cpuhp_cpu_state - Per cpu hotplug state storage
  * @state:	The current cpu state
  * @target:	The target state
+ * @cohort:	This CPU belongs to a combined boot group
+ * @activation:	Scheduler activation has been prepared for this CPU's group
+ * @prefix_running:	The AP is executing the target-local STARTING prefix
+ * @row_timing:	Trace callback entry and exit during grouped ONLINE steps
+ * @boot_group:	Boot group identifier used in trace records
+ * @prefix_limit:	Last STARTING state included in the target-local prefix
  * @boot_assets:	Resources staged for this CPU's PREPARE callbacks, or NULL
+ * @boot_parent_plus_one:	SMT primary CPU number plus one, or zero if none
+ * @prefix_sample:	Optional trace record for prefix execution and ordered commit
  * @local:	Optional trace record for AP-local startup before the ordered grant
  * @local.actor:	CPU executing the local startup phase
  * @local.enter:	Sequence number at entry to the local phase
@@ -99,8 +117,15 @@ struct cpuhp_cpu_state {
 	atomic_t		ap_sync_state;
 	struct completion	done_up;
 	struct completion	done_down;
+#ifdef CONFIG_HOTPLUG_PARALLEL
+	bool cohort, activation, prefix_running, row_timing;
+	unsigned int boot_group;
+	enum cpuhp_state prefix_limit;
+#endif
 #ifdef HAVE_CPUHP_BOOT_PREFETCH
 	struct boot_prep_assets *boot_assets;
+	unsigned int boot_parent_plus_one;
+	struct combined_prefix_sample *prefix_sample;
 	struct {
 		unsigned int actor, enter, exit;
 		bool sample;
@@ -328,6 +353,8 @@ static inline void cpuhp_lock_release(bool bringup) { }
  * @teardown:	Teardown function of the step
  * @cant_stop:	Bringup/teardown can't be stopped at this step
  * @multi_instance:	State has multiple instances which get added afterwards
+ * @bulk:	Boot policy for executing this step in a group
+ * @commit_prefix:	Optional ordered commit after the AP runs the local prefix
  */
 struct cpuhp_step {
 	const char		*name;
@@ -346,9 +373,34 @@ struct cpuhp_step {
 	/* public: */
 	bool			cant_stop;
 	bool			multi_instance;
+	enum cpuhp_boot_policy	bulk;
+	void			(*commit_prefix)(unsigned int cpu);
 };
 
 static DEFINE_MUTEX(cpuhp_state_mutex);
+#ifdef CONFIG_HOTPLUG_PARALLEL
+static bool combined_requested __initdata;
+
+bool __init cpuhp_boot_starting_requested(void)
+{
+	return combined_requested;
+}
+
+bool cpuhp_in_boot_cohort(unsigned int cpu)
+{
+	return READ_ONCE(per_cpu(cpuhp_state, cpu).cohort);
+}
+
+bool cpuhp_in_boot_activation(unsigned int cpu)
+{
+	return READ_ONCE(per_cpu(cpuhp_state, cpu).activation);
+}
+
+bool cpuhp_in_starting_prefix(unsigned int cpu)
+{
+	return READ_ONCE(per_cpu(cpuhp_state, cpu).prefix_running);
+}
+#endif
 static struct cpuhp_step cpuhp_hp_states[];
 
 static struct cpuhp_step *cpuhp_get_step(enum cpuhp_state state)
@@ -503,6 +555,47 @@ enum cpuhp_sync_state {
 #ifdef HAVE_X86_BOOT_DISCOVERY
 bool cpuhp_boot_pipeline __read_mostly;
 static atomic_t boot_local_seq = ATOMIC_INIT(0);
+static atomic_t boot_callback_seq = ATOMIC_INIT(0);
+
+enum combined_edge {
+	COMBINED_ENTER = 1, COMBINED_EXIT, COMBINED_KICK, COMBINED_DONE,
+	COMBINED_SHARED,
+};
+
+static void combined_event(unsigned int cpu, unsigned int group, int step,
+			   enum combined_edge edge)
+{
+	if (trace_cpuhp_combined_enabled())
+		trace_cpuhp_combined(cpu, group, step, edge, atomic_inc_return(&boot_callback_seq));
+}
+
+static void combined_prefix(struct cpuhp_cpu_state *st)
+{
+	struct combined_prefix_sample *s = st->prefix_sample;
+	unsigned int cpu = raw_smp_processor_id();
+	enum cpuhp_state i;
+
+	if (s) {
+		if (current != idle_thread_get(cpu))
+			panic("CPUHP combined: invalid STARTING actor on CPU%u", cpu);
+		s->actor = cpu;
+	}
+	WRITE_ONCE(st->prefix_running, true);
+	for (i = CPUHP_AP_IDLE_DEAD; i <= st->prefix_limit; i++) {
+		struct cpuhp_step *step = cpuhp_get_step(i);
+		unsigned int idx = i - CPUHP_AP_IDLE_DEAD;
+
+		if (cpuhp_step_empty(true, step) || step->bulk == CPUHP_BULK_START_PMU_TAIL)
+			continue;
+		if (s)
+			s->step[idx].enter = atomic_inc_return(&boot_callback_seq);
+		if (step->startup.single(cpu))
+			panic("CPUHP combined: CPU%u STARTING state %d failed", cpu, i);
+		if (s)
+			s->step[idx].exit = atomic_inc_return(&boot_callback_seq);
+	}
+	WRITE_ONCE(st->prefix_running, false);
+}
 
 /* Both edges precede RCU. No tracepoint, allocation, or timekeeper here. */
 static noinstr void boot_local_wait(struct cpuhp_cpu_state *st)
@@ -526,15 +619,33 @@ static noinstr void boot_local_wait(struct cpuhp_cpu_state *st)
 void noinstr cpuhp_boot_local_join(void)
 {
 	struct cpuhp_cpu_state *st = raw_cpu_ptr(&cpuhp_state);
+	unsigned long flags = 0;
+	bool prefix;
 
 	if (raw_atomic_read(&st->ap_sync_state) != SYNC_STATE_BOOT_LOCAL)
 		return;
 	if (st->local.sample)
 		st->local.exit = raw_atomic_inc_return(&boot_local_seq);
+	prefix = READ_ONCE(st->prefix_limit) > CPUHP_BRINGUP_CPU;
+	if (prefix) {
+		instrumentation_begin();
+		rcutree_report_cpu_starting(raw_smp_processor_id());
+		combined_prefix(st);
+		flags = current->flags;
+		current->flags |= PF_IDLE;
+		instrumentation_end();
+		ct_idle_enter();
+	}
 	raw_atomic_set_release(&st->ap_sync_state, SYNC_STATE_ALIVE);
-	/* No RCU, topology or vector publication until the ordinary grant. */
+	/* If registered with RCU, wait in EQS until ordered publication. */
 	while (raw_atomic_read_acquire(&st->ap_sync_state) != SYNC_STATE_SHOULD_ONLINE)
 		cpu_relax();
+	if (prefix) {
+		ct_idle_exit();
+		instrumentation_begin();
+		current_restore_flags(flags, PF_IDLE);
+		instrumentation_end();
+	}
 }
 #endif
 
@@ -1031,12 +1142,9 @@ cpuhp_reset_state(int cpu, struct cpuhp_cpu_state *st,
 		set_cpu_dying(cpu, !bringup);
 }
 
-/* Wake the AP hotplug thread, returns false if there is nothing to do */
-static bool cpuhp_kick_ap_nowait(struct cpuhp_cpu_state *st)
+/* Regular hotplug invocation of the AP hotplug thread */
+static void cpuhp_post_ap(struct cpuhp_cpu_state *st)
 {
-	if (!st->single && st->state == st->target)
-		return false;
-
 	st->result = 0;
 	/*
 	 * Make sure the above stores are visible before should_run becomes
@@ -1047,14 +1155,14 @@ static bool cpuhp_kick_ap_nowait(struct cpuhp_cpu_state *st)
 	st->should_run = true;
 	wake_up_process(st->thread);
 	finish_mark(st, FT_WAKE_RET);
-	return true;
 }
 
-/* Regular hotplug invocation of the AP hotplug thread */
 static void __cpuhp_kick_ap(struct cpuhp_cpu_state *st)
 {
-	if (cpuhp_kick_ap_nowait(st))
-		wait_for_ap_thread(st, st->bringup);
+	if (!st->single && st->state == st->target)
+		return;
+	cpuhp_post_ap(st);
+	wait_for_ap_thread(st, st->bringup);
 }
 
 static int cpuhp_kick_ap(int cpu, struct cpuhp_cpu_state *st,
@@ -1099,8 +1207,24 @@ static int bringup_wait_for_ap_online(unsigned int cpu)
 }
 
 #ifdef CONFIG_HOTPLUG_SPLIT_STARTUP
+static bool boot_parent_ready(unsigned int cpu)
+{
+#ifdef HAVE_X86_BOOT_DISCOVERY
+	unsigned int parent = per_cpu(cpuhp_state, cpu).boot_parent_plus_one;
+
+	if (parent && READ_ONCE(cpuhp_boot_pipeline)) {
+		parent--;
+		return cpu_online(parent) && cpu_active(parent) &&
+			per_cpu(cpuhp_state, parent).state == CPUHP_ONLINE;
+	}
+#endif
+	return true;
+}
+
 static int cpuhp_kick_ap_alive(unsigned int cpu)
 {
+	if (!boot_parent_ready(cpu))
+		return -EPERM;
 	if (!cpuhp_can_boot_ap(cpu))
 		return -EAGAIN;
 
@@ -1392,7 +1516,15 @@ static void cpuhp_thread_fun(unsigned int cpu)
 		 */
 		WARN_ON_ONCE(st->result);
 	} else {
+#ifdef HAVE_X86_BOOT_DISCOVERY
+		if (unlikely(st->row_timing))
+			combined_event(cpu, st->boot_group, state, COMBINED_ENTER);
+#endif
 		st->result = cpuhp_invoke_callback(cpu, state, bringup, st->node, &st->last);
+#ifdef HAVE_X86_BOOT_DISCOVERY
+		if (unlikely(st->row_timing))
+			combined_event(cpu, st->boot_group, state, COMBINED_EXIT);
+#endif
 	}
 
 	if (st->result) {
@@ -1415,10 +1547,7 @@ end:
 	}
 }
 
-/*
- * Start a single callback in the hotplug thread of a CPU, without waiting
- * for it. Has to be followed by cpuhp_invoke_ap_callback_finish().
- */
+/* A single posted callback must be reaped before reusing this CPU's state. */
 static void cpuhp_invoke_ap_callback_start(struct cpuhp_cpu_state *st,
 					   enum cpuhp_state state, bool bringup,
 					   struct hlist_node *node)
@@ -1431,10 +1560,9 @@ static void cpuhp_invoke_ap_callback_start(struct cpuhp_cpu_state *st,
 	st->cb_state = state;
 	st->single = true;
 
-	cpuhp_kick_ap_nowait(st);
+	cpuhp_post_ap(st);
 }
 
-/* Wait for a callback started by cpuhp_invoke_ap_callback_start() */
 static int cpuhp_invoke_ap_callback_finish(struct cpuhp_cpu_state *st)
 {
 	int ret;
@@ -1444,8 +1572,7 @@ static int cpuhp_invoke_ap_callback_finish(struct cpuhp_cpu_state *st)
 	/*
 	 * If we failed and did a partial, do a rollback.
 	 */
-	ret = st->result;
-	if (ret && st->last) {
+	if ((ret = st->result) && st->last) {
 		st->rollback = true;
 		st->bringup = !st->bringup;
 
@@ -1460,10 +1587,8 @@ static int cpuhp_invoke_ap_callback_finish(struct cpuhp_cpu_state *st)
 	return ret;
 }
 
-/* Invoke a single callback on a remote cpu */
-static int
-cpuhp_invoke_ap_callback(int cpu, enum cpuhp_state state, bool bringup,
-			 struct hlist_node *node)
+static int cpuhp_invoke_ap_callback(int cpu, enum cpuhp_state state, bool bringup,
+				    struct hlist_node *node)
 {
 	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
 
@@ -1472,17 +1597,11 @@ cpuhp_invoke_ap_callback(int cpu, enum cpuhp_state state, bool bringup,
 
 	cpuhp_lock_acquire(false);
 	cpuhp_lock_release(false);
-
 	cpuhp_lock_acquire(true);
 	cpuhp_lock_release(true);
 
-	/*
-	 * If we are up and running, use the hotplug thread. For early calls
-	 * we invoke the thread function directly.
-	 */
 	if (!st->thread)
 		return cpuhp_invoke_callback(cpu, state, bringup, node, NULL);
-
 	cpuhp_invoke_ap_callback_start(st, state, bringup, node);
 	return cpuhp_invoke_ap_callback_finish(st);
 }
@@ -1889,6 +2008,30 @@ void notify_cpu_starting(unsigned int cpu)
 	rcutree_report_cpu_starting(cpu);	/* Enables RCU usage on this CPU. */
 	cpumask_set_cpu(cpu, &cpus_booted_once_mask);
 
+#ifdef HAVE_X86_BOOT_DISCOVERY
+	if (unlikely(st->prefix_limit > CPUHP_BRINGUP_CPU)) {
+		enum cpuhp_state i, limit = st->prefix_limit;
+
+		for (i = CPUHP_AP_IDLE_DEAD; i <= limit; i++) {
+			struct cpuhp_step *step = cpuhp_get_step(i);
+
+			if (cpuhp_step_empty(true, step))
+				continue;
+			st->state = i;
+			if (step->bulk == CPUHP_BULK_START_PMU_TAIL) {
+				if (cpuhp_invoke_callback(cpu, i, true, NULL, NULL))
+					panic("CPUHP combined: CPU%u ordered STARTING failed", cpu);
+			} else if (step->commit_prefix) {
+				step->commit_prefix(cpu);
+			}
+			if (st->prefix_sample)
+				st->prefix_sample->step[i - CPUHP_AP_IDLE_DEAD].commit =
+					atomic_inc_return(&boot_callback_seq);
+		}
+		st->state = limit;
+		st->prefix_limit = CPUHP_INVALID;
+	}
+#endif
 	/*
 	 * STARTING must not fail!
 	 */
@@ -2173,6 +2316,12 @@ early_param("cpuhp.ready", cpuhp_ready_setup);
 
 static bool pipeline_requested __initdata;
 
+static int __init cpuhp_combined_setup(char *arg)
+{
+	return arg ? kstrtobool(arg, &combined_requested) : -EINVAL;
+}
+early_param("cpuhp.combined", cpuhp_combined_setup);
+
 static int __init cpuhp_pipeline_setup(char *arg)
 {
 	return arg ? kstrtobool(arg, &pipeline_requested) : -EINVAL;
@@ -2185,7 +2334,7 @@ struct boot_send {
 	unsigned int cpu, owner;
 	int result;
 	u64 end;
-	bool queued, wrong_owner;
+	bool queued, wrong_owner, combined;
 };
 
 #define BOOT_READY_BURST 4
@@ -2217,7 +2366,12 @@ struct boot_ready {
 	struct boot_stage *stages;
 	struct boot_stage_stats staged;
 	unsigned int cursor;
-	unsigned int group[BOOT_READY_BURST], nr_group, groups, local_targets, max_width;
+	unsigned int small[BOOT_READY_BURST], *group, capacity;
+	unsigned int nr_group, groups, local_targets, max_width;
+	struct cpumask *waiting;
+	struct combined_prefix_sample *prefix_samples;
+	unsigned int row_targets, sibling_checks, max_stages;
+	bool combined, prefer_sibling;
 	unsigned int early, direct_errors;
 	bool busy, no_worker;
 };
@@ -2225,13 +2379,22 @@ struct boot_ready {
 static int __init boot_ready_up(unsigned int cpu, enum cpuhp_state goal)
 {
 	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+	bool deferred = st->cohort;
 	int ret;
 
+	if (deferred)
+		WRITE_ONCE(st->cohort, false);
 	if (goal == CPUHP_ONLINE)
 		finish_attach(st, cpu);
 	ret = cpu_up(cpu, goal);
 	if (goal == CPUHP_ONLINE)
 		finish_detach(st, ret);
+	if (deferred) {
+		cpus_write_lock();
+		relay_boot_cohort_published(cpumask_of(cpu));
+		page_alloc_boot_cohort_done();
+		cpus_write_unlock();
+	}
 
 	if (ret) {
 		/* Unlike the stock sweep, another controller may be in cpu_up(). */
@@ -2287,6 +2450,13 @@ static void __init boot_native_send(struct work_struct *work)
 	migrate_disable();
 	tx->wrong_owner = raw_smp_processor_id() != tx->owner;
 	if (!tx->wrong_owner) {
+		if (tx->combined) {
+			unsigned int parent = per_cpu(cpuhp_state, tx->cpu).boot_parent_plus_one;
+
+			if (!boot_parent_ready(tx->cpu))
+				panic("CPUHP combined: CPU%u has no completed primary", tx->cpu);
+			combined_event(tx->cpu, 0, parent ? (int)parent - 1 : -1, COMBINED_KICK);
+		}
 		trace_cpuhp_ready_send(tx->cpu, true, 0);
 		tx->result = x86_boot_send_kick(tx->cpu, &tx->kick);
 		tx->end = ktime_get_ns();
@@ -2412,8 +2582,36 @@ boot_stage_start(struct boot_ready *ctx, const struct cpumask *launches,
  * pre-RCU gate before anyone can modify common CPU capabilities. No IRQ
  * descriptors, topology maps or hotplug callbacks are touched at this gate.
  */
-static void __init boot_local_start(struct boot_ready *ctx, struct cpumask *pending)
+static enum cpuhp_state __init combined_prefix_limit(void)
 {
+	enum cpuhp_state i, last = CPUHP_BRINGUP_CPU;
+	bool deferred_pmu = false;
+
+	if (!IS_ENABLED(CONFIG_CONTEXT_TRACKING_IDLE))
+		return last;
+	for (i = CPUHP_AP_IDLE_DEAD; i < CPUHP_AP_ONLINE; i++) {
+		struct cpuhp_step *step = cpuhp_get_step(i);
+
+		if (cpuhp_step_empty(true, step))
+			continue;
+		if (step->multi_instance)
+			break;
+		if (step->bulk == CPUHP_BULK_START_PMU_TAIL) {
+			deferred_pmu = true;
+			continue;
+		}
+		if (step->bulk != CPUHP_BULK_START_LOCAL ||
+		    (deferred_pmu && (i != CPUHP_AP_HRTIMERS_DYING ||
+				      step->commit_prefix != hrtimers_commit_starting_prefix)))
+			break;
+		last = i;
+	}
+	return last;
+}
+
+static void __init boot_local_start(struct boot_ready *ctx, struct cpumask *pending, bool rows)
+{
+	enum cpuhp_state limit = rows ? combined_prefix_limit() : CPUHP_INVALID;
 	unsigned int cpu;
 
 	ctx->nr_group = 0;
@@ -2425,11 +2623,20 @@ static void __init boot_local_start(struct boot_ready *ctx, struct cpumask *pend
 		if (cpu_hotplug_disabled || !cpu_present(cpu) || !cpu_bootable(cpu) ||
 		    st->state != CPUHP_BP_KICK_AP || st->fail != CPUHP_INVALID)
 			continue;
+		/* Preserve the first SMT mitigation transition and its post-writer update. */
+		if (ctx->combined && ctx->nr_group && cpuhp_smt_aware() && !sched_smt_active() &&
+		    !topology_is_primary_thread(cpu))
+			continue;
+		st->prefix_limit = limit;
+		st->prefix_sample = rows && ctx->prefix_samples ? &ctx->prefix_samples[cpu] : NULL;
+		st->boot_group = ctx->groups + 1;
 		st->local.sample = trace_cpuhp_pipeline_local_enabled();
 		atomic_set_release(&st->ap_sync_state, SYNC_STATE_BOOT_LOCAL);
 		ctx->group[ctx->nr_group++] = cpu;
 		cpumask_clear_cpu(cpu, pending);
-		if (ctx->nr_group == BOOT_READY_BURST)
+		if (ctx->nr_group == ctx->capacity ||
+		    (ctx->combined && cpuhp_smt_aware() && !sched_smt_active() &&
+		     !topology_is_primary_thread(cpu)))
 			break;
 	}
 	if (ctx->nr_group) {
@@ -2464,9 +2671,11 @@ static void __init boot_local_join(struct boot_ready *ctx)
 static void __init boot_pipeline_finish_locked(struct boot_ready *ctx, unsigned int cpu)
 {
 	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+	bool deferred = st->cohort;
 	int ret;
 
 	lockdep_assert_cpus_held();
+	WRITE_ONCE(st->cohort, false);
 	finish_attach(st, cpu);
 	ret = cpu_up_cpuslocked(cpu, 0, CPUHP_ONLINE);
 	finish_detach(st, ret);
@@ -2479,6 +2688,184 @@ static void __init boot_pipeline_finish_locked(struct boot_ready *ctx, unsigned 
 		pr_warn("CPUHP pipeline: CPU%u finish failed (%d)\n", cpu, ret);
 		ctx->direct_errors++;
 	}
+	if (deferred) {
+		relay_boot_cohort_published(cpumask_of(cpu));
+		page_alloc_boot_cohort_done();
+	}
+	st->prefix_sample = NULL;
+}
+
+static bool __init combined_can_group(void)
+{
+	enum cpuhp_state i;
+
+	for (i = CPUHP_AP_ONLINE_IDLE + 1; i < CPUHP_ONLINE; i++) {
+		struct cpuhp_step *s = cpuhp_get_step(i);
+
+		if (!cpuhp_step_empty(true, s) &&
+		    (s->multi_instance || s->bulk == CPUHP_BULK_UNREVIEWED)) {
+			pr_info_once("CPUHP combined: %ps requires ordinary full finish\n",
+				     s->startup.single);
+			return false;
+		}
+	}
+	return true;
+}
+
+static void __init combined_shared(unsigned int cpu, enum cpuhp_state goal)
+{
+	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+
+	cpuhp_set_state(cpu, st, goal);
+	st->state = goal;
+	combined_event(cpu, st->boot_group, goal, COMBINED_SHARED);
+}
+
+/*
+ * The controller retains the writer. Each AP runs its callbacks on its own
+ * hotplug thread. A successful shared update covers only this fixed mask.
+ * Drain every outstanding invocation before rollback or releasing the mask.
+ */
+static void __init combined_online(struct cpumask *members, struct cpumask *failed,
+				   enum cpuhp_state boundary)
+{
+	enum cpuhp_state i;
+	unsigned int cpu;
+
+	for (i = boundary + 1; i < CPUHP_ONLINE && !cpumask_empty(members); i++) {
+		struct cpuhp_step *s = cpuhp_get_step(i);
+		enum cpuhp_boot_policy policy = s->bulk;
+		enum cpuhp_state goal = i, prev;
+		unsigned int elected = nr_cpu_ids;
+		bool rebind = false;
+
+		if (cpuhp_step_empty(true, s))
+			continue;
+		prev = per_cpu(cpuhp_state, cpumask_first(members)).state;
+		if (i == CPUHP_AP_IRQ_AFFINITY_ONLINE && s->startup.single == irq_affinity_online_cpu) {
+			irq_lock_sparse();
+			if (!irq_may_have_managed_irqs()) {
+				for_each_cpu(cpu, members)
+					combined_shared(cpu, i);
+				irq_unlock_sparse();
+				continue;
+			}
+			irq_unlock_sparse();
+		}
+		if (i == CPUHP_AP_WORKQUEUE_ONLINE && s->startup.single == workqueue_online_cpu) {
+			rebind = workqueue_boot_cohort_begin(members);
+			if (rebind)
+				policy = CPUHP_BULK_PARALLEL;
+		}
+		/* RNG resets the local IRQ pool; RCU independently adds its leaf bit. */
+		if (i == CPUHP_AP_RANDOM_ONLINE && s->startup.single == random_online_cpu &&
+		    cpuhp_get_step(CPUHP_AP_RCUTREE_ONLINE)->startup.single == rcutree_online_cpu &&
+		    CPUHP_AP_RCUTREE_ONLINE == i + 1)
+			goal = CPUHP_AP_RCUTREE_ONLINE;
+		if (i == CPUHP_AP_ACTIVE && s->startup.single == sched_cpu_activate &&
+		    sched_prepare_boot_activation(members)) {
+			for_each_cpu(cpu, members)
+				WRITE_ONCE(per_cpu(cpuhp_state, cpu).activation, true);
+			policy = CPUHP_BULK_PARALLEL;
+		}
+		for_each_cpu(cpu, members) {
+			struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+
+			if (policy == CPUHP_BULK_ONCE && elected < nr_cpu_ids) {
+				combined_shared(cpu, goal);
+				continue;
+			}
+			if (policy == CPUHP_BULK_PARALLEL) {
+				cpuhp_set_state(cpu, st, goal);
+				cpuhp_post_ap(st);
+			} else if (cpuhp_kick_ap(cpu, st, goal)) {
+				cpumask_set_cpu(cpu, failed);
+				cpumask_clear_cpu(cpu, members);
+			} else if (policy == CPUHP_BULK_ONCE) {
+				elected = cpu;
+			}
+		}
+		if (policy == CPUHP_BULK_PARALLEL) {
+			for_each_cpu(cpu, members)
+				wait_for_ap_thread(per_cpu_ptr(&cpuhp_state, cpu), true);
+			if (rebind)
+				workqueue_boot_cohort_done(members);
+			for_each_cpu(cpu, members) {
+				struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+
+				if (st->result) {
+					cpuhp_reset_state(cpu, st, prev);
+					__cpuhp_kick_ap(st);
+					cpumask_clear_cpu(cpu, members);
+					cpumask_set_cpu(cpu, failed);
+				}
+			}
+		}
+		i = goal;
+	}
+	for_each_cpu(cpu, members) {
+		struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+
+		if (WARN_ON_ONCE(!cpu_active(cpu) || st->state != CPUHP_AP_ACTIVE))
+			panic("CPUHP combined: CPU%u incomplete publication", cpu);
+		st->state = st->target = CPUHP_ONLINE;
+		combined_event(cpu, st->boot_group, CPUHP_ONLINE, COMBINED_DONE);
+	}
+}
+
+static void __init combined_finish(struct boot_ready *ctx, struct cpumask *failed)
+{
+	static struct cpumask members __initdata, published __initdata;
+	enum cpuhp_state boundary = CPUHP_AP_ONLINE_IDLE;
+	unsigned int cpu, i;
+
+	lockdep_assert_cpus_held();
+	if (!cpuhp_step_empty(true, cpuhp_get_step(CPUHP_AP_HYPERV_ONLINE)))
+		boundary = CPUHP_AP_HYPERV_ONLINE;
+	cpumask_clear(&members);
+	cpumask_clear(&published);
+	for (i = 0; i < ctx->nr_group; i++) {
+		struct cpuhp_cpu_state *st;
+		int ret;
+
+		cpu = ctx->group[i];
+		st = per_cpu_ptr(&cpuhp_state, cpu);
+		WRITE_ONCE(st->row_timing, trace_cpuhp_combined_enabled());
+		ret = cpu_up_cpuslocked(cpu, 0, boundary);
+		if (st->prefix_sample) {
+			struct combined_prefix_sample *s = st->prefix_sample;
+			unsigned int j;
+
+			for (j = 0; j < ARRAY_SIZE(s->step); j++)
+				if (s->step[j].enter || s->step[j].commit)
+					trace_cpuhp_combined_prefix(cpu, s->actor, st->boot_group,
+								   CPUHP_AP_IDLE_DEAD + j,
+								   s->step[j].enter, s->step[j].exit,
+								   s->step[j].commit);
+			st->prefix_sample = NULL;
+		}
+		if (ret) {
+			if (atomic_read(&st->ap_sync_state) == SYNC_STATE_ALIVE)
+				panic("CPUHP combined: CPU%u lost its native grant (%d)", cpu, ret);
+			cpumask_set_cpu(cpu, failed);
+			continue;
+		}
+		if (WARN_ON_ONCE(!cpu_online(cpu) || st->state != boundary))
+			panic("CPUHP combined: CPU%u failed ordered publication", cpu);
+		cpumask_set_cpu(cpu, &members);
+		cpumask_set_cpu(cpu, &published);
+		ctx->row_targets++;
+	}
+	relay_boot_cohort_published(&published);
+	page_alloc_boot_cohort_done();
+	combined_online(&members, failed, boundary);
+	for (i = 0; i < ctx->nr_group; i++) {
+		struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, ctx->group[i]);
+
+		WRITE_ONCE(st->row_timing, false);
+		WRITE_ONCE(st->activation, false);
+		WRITE_ONCE(st->cohort, false);
+	}
 }
 
 /* Return with no ticket in flight and no provisional KICK visible to CPUHP. */
@@ -2487,15 +2874,21 @@ static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *lau
 				     struct cpumask *senders, u64 *last_send)
 {
 	static struct cpumask owners __initdata, batch __initdata;
+	static struct cpumask selected __initdata;
+	static struct cpumask failed __initdata;
+	const struct cpumask *remaining = launches;
 	unsigned int bp = get_boot_cpu_id(), cpu, n, owner;
 	unsigned int index = 0;
 	struct boot_rb_shape *rings = NULL;
 	struct boot_send *tx;
+	bool rows;
 
 	cpu_maps_update_begin();
 	cpus_write_lock();
+	rows = ctx->combined && combined_can_group();
+	cpumask_clear(&failed);
 	if (cpuhp_boot_pipeline)
-		boot_local_start(ctx, pending);
+		boot_local_start(ctx, pending, rows);
 	cpumask_and(&owners, cpu_online_mask, cpu_active_mask);
 	for_each_cpu(cpu, &owners)
 		if (cpu != bp && per_cpu(cpuhp_state, cpu).state != CPUHP_ONLINE)
@@ -2506,13 +2899,41 @@ static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *lau
 	/* Recheck readiness after four launches, not after one per sender. */
 	if (boot_ready_policy >= BOOT_READY_ROLL)
 		n = BOOT_READY_BURST;
-	if (ctx->stages && !cpumask_empty(launches))
+	if (ctx->combined) {
+		const struct cpumask *primaries = cpuhp_get_primary_thread_mask();
+		unsigned int left = min(ctx->capacity, max(BOOT_READY_BURST,
+							  cpumask_weight(&owners)));
+
+		/* Spread scratch over available owners; never tie native width to polling. */
+		cpumask_clear(&selected);
+		while (left-- && !cpumask_empty(launches)) {
+			if (ctx->waiting && ctx->prefer_sibling)
+				cpu = cpumask_first_andnot(launches, primaries);
+			else
+				cpu = cpumask_first_and(launches, primaries);
+			if (cpu >= nr_cpu_ids)
+				cpu = cpumask_first(launches);
+			ctx->prefer_sibling = cpumask_test_cpu(cpu, primaries);
+			cpumask_set_cpu(cpu, &selected);
+			cpumask_clear_cpu(cpu, launches);
+		}
+		launches = &selected;
+		n = cpumask_weight(launches);
+	}
+	if (ctx->stages && !cpumask_empty(launches)) {
+		ctx->max_stages = max(ctx->max_stages, min(n, cpumask_weight(launches)));
 		rings = boot_stage_start(ctx, launches, &owners, n);
+	}
 	if (ctx->nr_group) {
 		/* The writer pins stage snapshots until consume/discard below. */
 		boot_local_join(ctx);
-		ctx->early += !cpumask_empty(launches);
-		boot_pipeline_finish_locked(ctx, ctx->group[0]);
+		if (!cpumask_empty(launches) || !cpumask_empty(remaining) ||
+		    (ctx->waiting && !cpumask_empty(ctx->waiting)))
+			ctx->early += rows ? ctx->nr_group : 1;
+		if (rows)
+			combined_finish(ctx, &failed);
+		else
+			boot_pipeline_finish_locked(ctx, ctx->group[0]);
 	}
 	cpumask_clear(&batch);
 	while (n-- && !cpumask_empty(launches)) {
@@ -2527,6 +2948,7 @@ static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *lau
 		if (s && s->queued)
 			flush_work(&s->work);
 		if (cpu_hotplug_disabled || !cpu_present(cpu) || !cpu_bootable(cpu) ||
+		    !boot_parent_ready(cpu) ||
 		    st->state != CPUHP_OFFLINE || st->fail != CPUHP_INVALID) {
 			if (s)
 				boot_stage_discard(s);
@@ -2540,6 +2962,7 @@ static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *lau
 				boot_stage_work(&s->work);
 			WRITE_ONCE(st->boot_assets, &s->assets);
 		}
+		WRITE_ONCE(st->cohort, ctx->combined);
 		ret = cpu_up_cpuslocked(cpu, 0, CPUHP_BP_KICK_AP - 1);
 		if (s) {
 			struct boot_prep_assets *a = &s->assets;
@@ -2560,6 +2983,10 @@ static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *lau
 			ret = x86_boot_prepare_kick(cpu, idle_thread_get(cpu), &tx->kick);
 		if (ret) {
 			pr_warn("CPUHP ready: CPU%u prepare failed (%d); no IPI\n", cpu, ret);
+			if (ctx->combined) {
+				relay_boot_cohort_published(cpumask_of(cpu));
+				WRITE_ONCE(st->cohort, false);
+			}
 			cpuhp_set_state(cpu, st, CPUHP_OFFLINE);
 			WARN_ON(cpuhp_invoke_callback_range(false, cpu, st, CPUHP_OFFLINE));
 			cpumask_set_cpu(cpu, retry);
@@ -2568,6 +2995,9 @@ static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *lau
 		cpuhp_set_state(cpu, st, CPUHP_BP_KICK_AP);
 		x86_boot_discovery_arm(cpu);
 		tx->cpu = cpu;
+		tx->combined = ctx->combined;
+		if (ctx->combined && st->boot_parent_plus_one)
+			ctx->sibling_checks++;
 		tx->owner = s ? s->owner : (boot_ready_policy == BOOT_READY_LOCAL ? bp : owner);
 		owner = cpumask_next_wrap(owner, &owners);
 		cpumask_set_cpu(cpu, &batch);
@@ -2605,12 +3035,29 @@ static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *lau
 	 * Keep the map mutex until every locally initialized AP is committed.
 	 * Drop the writer for each SMT update, with no stage jobs outstanding.
 	 */
-	for (index = 1; index < ctx->nr_group; index++) {
-		ctx->early += !cpumask_empty(launches);
+	for (index = 1; !rows && index < ctx->nr_group; index++) {
+		ctx->early += !cpumask_empty(remaining) ||
+			      (ctx->waiting && !cpumask_empty(ctx->waiting));
 		cpus_write_lock();
 		boot_pipeline_finish_locked(ctx, ctx->group[index]);
 		cpus_write_unlock();
 		arch_smt_update();
+	}
+	for_each_cpu(cpu, &failed) {
+		struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+
+		ctx->direct_errors++;
+		pr_err("CPUHP combined: rolling back CPU%u at state %d\n", cpu, st->state);
+		if (cpu_online(cpu)) {
+			if (st->state < CPUHP_AP_ONLINE_IDLE || _cpu_down(cpu, 0, CPUHP_OFFLINE))
+				panic("CPUHP combined: CPU%u rollback failed", cpu);
+		} else {
+			cpus_write_lock();
+			cpuhp_set_state(cpu, st, CPUHP_OFFLINE);
+			WARN_ON(cpuhp_invoke_callback_range(false, cpu, st, CPUHP_OFFLINE));
+			cpus_write_unlock();
+		}
+		relay_boot_cohort_published(cpumask_of(cpu));
 	}
 	cpu_maps_update_done();
 }
@@ -2649,9 +3096,44 @@ static bool __init boot_ready_mask(struct boot_ready *ctx, const struct cpumask 
 			}
 		}
 	}
-	while (!cpumask_empty(&launches) || !cpumask_empty(&pending)) {
+	if (ctx->waiting) {
+		cpumask_clear(ctx->waiting);
+		for_each_cpu(cpu, &launches) {
+			if (!boot_parent_ready(cpu)) {
+				cpumask_clear_cpu(cpu, &launches);
+				cpumask_set_cpu(cpu, ctx->waiting);
+			}
+		}
+	}
+	while (!cpumask_empty(&launches) || !cpumask_empty(&pending) ||
+	       (ctx->waiting && (!cpumask_empty(ctx->waiting) || !cpumask_empty(&retry)))) {
 		if (cpuhp_boot_pipeline) {
-			bool launching = !cpumask_empty(&launches);
+			bool launching;
+
+			if (ctx->waiting) {
+				for_each_cpu(cpu, ctx->waiting) {
+					if (boot_parent_ready(cpu)) {
+						cpumask_clear_cpu(cpu, ctx->waiting);
+						cpumask_set_cpu(cpu, &launches);
+					}
+				}
+				if (cpumask_empty(&launches) && cpumask_empty(&pending)) {
+					cpu = cpumask_first(&retry);
+					if (cpu < nr_cpu_ids) {
+						cpumask_clear_cpu(cpu, &retry);
+						if (boot_ready_up(cpu, CPUHP_ONLINE))
+							failed++;
+						continue;
+					}
+					if (!cpumask_empty(ctx->waiting)) {
+						failed += cpumask_weight(ctx->waiting);
+						pr_err("CPUHP combined: no completed parent for %u targets\n",
+						       cpumask_weight(ctx->waiting));
+					}
+					break;
+				}
+			}
+			launching = !cpumask_empty(&launches);
 
 			boot_ready_launch(ctx, &launches, &pending, &retry, &senders, &last_send);
 			if (launching)
@@ -2752,7 +3234,8 @@ static bool __init boot_ready_mask(struct boot_ready *ctx, const struct cpumask 
 static bool __init cpuhp_ready_boot(unsigned int max_cpus)
 {
 	struct boot_ready ctx = { .owner = nr_cpu_ids };
-	static struct cpumask mask __initdata;
+	static struct cpumask mask __initdata, waiting __initdata;
+	unsigned int cpu, left;
 
 	if (!boot_ready_policy)
 		return false;
@@ -2782,8 +3265,24 @@ static bool __init cpuhp_ready_boot(unsigned int max_cpus)
 		}
 	}
 	if (boot_ready_policy >= BOOT_READY_STAGE) {
-		ctx.stages = kcalloc(BOOT_READY_BURST, sizeof(*ctx.stages), GFP_KERNEL);
+		ctx.group = ctx.small;
+		ctx.capacity = BOOT_READY_BURST;
+		ctx.combined = combined_requested && pipeline_requested &&
+			boot_ready_policy == BOOT_READY_PREP && x86_boot_can_pipeline();
+		if (ctx.combined) {
+			ctx.group = kcalloc(nr_cpu_ids, sizeof(*ctx.group), GFP_KERNEL);
+			if (!ctx.group) {
+				pr_warn("CPUHP combined: group allocation failed; retaining pipeline\n");
+				ctx.combined = false;
+				ctx.group = ctx.small;
+			} else {
+				ctx.capacity = nr_cpu_ids;
+			}
+		}
+		ctx.stages = kcalloc(ctx.capacity, sizeof(*ctx.stages), GFP_KERNEL);
 		if (!ctx.stages) {
+			if (ctx.combined)
+				kfree(ctx.group);
 			destroy_workqueue(ctx.send_wq);
 			kfree(ctx.tx);
 			return false;
@@ -2792,7 +3291,17 @@ static bool __init cpuhp_ready_boot(unsigned int max_cpus)
 	}
 	init_completion(&ctx.done);
 	if (boot_ready_policy == BOOT_READY_PREP) {
-		finish_alloc();
+		if (!ctx.combined)
+			finish_alloc();
+		else {
+			pr_info("CPUHP combined: group callback protocol; using combined events\n");
+			if (trace_cpuhp_combined_enabled() && trace_cpuhp_combined_prefix_enabled()) {
+				ctx.prefix_samples = kvcalloc(nr_cpu_ids, sizeof(*ctx.prefix_samples),
+							      GFP_KERNEL);
+				if (!ctx.prefix_samples)
+					pr_warn("CPUHP combined: no STARTING sample storage\n");
+			}
+		}
 		x86_boot_discovery_begin();
 		if (pipeline_requested && x86_boot_can_pipeline())
 			WRITE_ONCE(cpuhp_boot_pipeline, true);
@@ -2800,6 +3309,49 @@ static bool __init cpuhp_ready_boot(unsigned int max_cpus)
 			pr_info("CPUHP pipeline: unsupported native setup; retaining prep\n");
 	}
 	kthread_init_work(&ctx.work, boot_ready_finish);
+	if (ctx.combined && cpuhp_smt_aware() && x86_boot_can_mix_threads() &&
+	    topology_is_primary_thread(get_boot_cpu_id())) {
+		const struct cpumask *primary = cpuhp_get_primary_thread_mask();
+		bool ok = true;
+
+		/* Match the stock maxcpus selection even though execution order differs. */
+		left = max_cpus - min(max_cpus, num_online_cpus());
+		cpumask_clear(&mask);
+		for_each_cpu_and(cpu, cpu_present_mask, primary) {
+			if (!left)
+				break;
+			if (cpu_online(cpu))
+				continue;
+			cpumask_set_cpu(cpu, &mask);
+			left--;
+		}
+		for_each_cpu_andnot(cpu, cpu_present_mask, primary) {
+			int parent;
+
+			if (!left)
+				break;
+			if (cpu_online(cpu))
+				continue;
+			parent = topology_get_primary_thread(cpu);
+			if (parent < 0 || parent >= nr_cpu_ids || parent == cpu ||
+			    !cpumask_test_cpu(parent, primary) ||
+			    !(cpu_online(parent) || cpumask_test_cpu(parent, &mask))) {
+				ok = false;
+				break;
+			}
+			per_cpu(cpuhp_state, cpu).boot_parent_plus_one = parent + 1;
+			cpumask_set_cpu(cpu, &mask);
+			left--;
+		}
+		if (ok) {
+			ctx.waiting = &waiting;
+			boot_ready_mask(&ctx, &mask, nr_cpu_ids);
+			goto done;
+		}
+		for_each_possible_cpu(cpu)
+			per_cpu(cpuhp_state, cpu).boot_parent_plus_one = 0;
+		pr_info("CPUHP combined: ambiguous SMT topology; retaining SMT rounds\n");
+	}
 	if (cpuhp_smt_aware()) {
 		cpumask_and(&mask, cpu_present_mask, cpuhp_get_primary_thread_mask());
 		if (!boot_ready_mask(&ctx, &mask, max_cpus)) {
@@ -2815,6 +3367,14 @@ static bool __init cpuhp_ready_boot(unsigned int max_cpus)
 	}
 done:
 	WRITE_ONCE(cpuhp_boot_pipeline, false);
+	if (ctx.combined) {
+		pr_info("CPUHP combined: grouped=%u checked_siblings=%u max_stages=%u per_core=%u\n",
+			ctx.row_targets, ctx.sibling_checks, ctx.max_stages, !!ctx.waiting);
+		for_each_possible_cpu(cpu)
+			per_cpu(cpuhp_state, cpu).boot_parent_plus_one = 0;
+		kvfree(ctx.prefix_samples);
+		kfree(ctx.group);
+	}
 	if (ctx.worker)
 		kthread_destroy_worker(ctx.worker);
 	if (ctx.send_wq)
@@ -3156,6 +3716,10 @@ static struct cpuhp_step cpuhp_hp_states[] = {
 	/* First state is scheduler control. Interrupts are disabled */
 	[CPUHP_AP_SCHED_STARTING] = {
 		.name			= "sched:starting",
+#ifdef CONFIG_HOTPLUG_PARALLEL
+		.bulk			= CPUHP_BULK_START_LOCAL,
+		.commit_prefix		= sched_commit_starting_prefix,
+#endif
 		.startup.single		= sched_cpu_starting,
 		.teardown.single	= sched_cpu_dying,
 	},
@@ -3171,6 +3735,10 @@ static struct cpuhp_step cpuhp_hp_states[] = {
 	},
 	[CPUHP_AP_HRTIMERS_DYING] = {
 		.name			= "hrtimers:dying",
+#ifdef CONFIG_HOTPLUG_PARALLEL
+		.bulk			= CPUHP_BULK_START_LOCAL,
+		.commit_prefix		= hrtimers_commit_starting_prefix,
+#endif
 		.startup.single		= hrtimers_cpu_starting,
 		.teardown.single	= hrtimers_cpu_dying,
 	},
@@ -3204,36 +3772,43 @@ static struct cpuhp_step cpuhp_hp_states[] = {
 	/* Handle smpboot threads park/unpark */
 	[CPUHP_AP_SMPBOOT_THREADS] = {
 		.name			= "smpboot/threads:online",
+		.bulk			= CPUHP_BULK_PARALLEL,
 		.startup.single		= smpboot_unpark_threads,
 		.teardown.single	= smpboot_park_threads,
 	},
 	[CPUHP_AP_IRQ_AFFINITY_ONLINE] = {
 		.name			= "irq/affinity:online",
+		.bulk			= CPUHP_BULK_ORDERED,
 		.startup.single		= irq_affinity_online_cpu,
 		.teardown.single	= NULL,
 	},
 	[CPUHP_AP_PERF_ONLINE] = {
 		.name			= "perf:online",
+		.bulk			= CPUHP_BULK_PARALLEL,
 		.startup.single		= perf_event_init_cpu,
 		.teardown.single	= perf_event_exit_cpu,
 	},
 	[CPUHP_AP_WATCHDOG_ONLINE] = {
 		.name			= "lockup_detector:online",
+		.bulk			= CPUHP_BULK_ORDERED,
 		.startup.single		= lockup_detector_online_cpu,
 		.teardown.single	= lockup_detector_offline_cpu,
 	},
 	[CPUHP_AP_WORKQUEUE_ONLINE] = {
 		.name			= "workqueue:online",
+		.bulk			= CPUHP_BULK_ORDERED,
 		.startup.single		= workqueue_online_cpu,
 		.teardown.single	= workqueue_offline_cpu,
 	},
 	[CPUHP_AP_RANDOM_ONLINE] = {
 		.name			= "random:online",
+		.bulk			= CPUHP_BULK_PARALLEL,
 		.startup.single		= random_online_cpu,
 		.teardown.single	= NULL,
 	},
 	[CPUHP_AP_RCUTREE_ONLINE] = {
 		.name			= "RCU/tree:online",
+		.bulk			= CPUHP_BULK_PARALLEL,
 		.startup.single		= rcutree_online_cpu,
 		.teardown.single	= rcutree_offline_cpu,
 	},
@@ -3246,6 +3821,7 @@ static struct cpuhp_step cpuhp_hp_states[] = {
 	/* Last state is scheduler control setting the cpu active */
 	[CPUHP_AP_ACTIVE] = {
 		.name			= "sched:active",
+		.bulk			= CPUHP_BULK_ORDERED,
 		.startup.single		= sched_cpu_activate,
 		.teardown.single	= sched_cpu_deactivate,
 	},
@@ -3331,6 +3907,8 @@ static int cpuhp_store_callbacks(enum cpuhp_state state, const char *name,
 	sp->teardown.single = teardown;
 	sp->name = name;
 	sp->multi_instance = multi_instance;
+	sp->bulk = CPUHP_BULK_UNREVIEWED;
+	sp->commit_prefix = NULL;
 	INIT_HLIST_HEAD(&sp->list);
 	return ret;
 }
@@ -3565,7 +4143,7 @@ int __cpuhp_state_add_instance(enum cpuhp_state state, struct hlist_node *node,
 EXPORT_SYMBOL_GPL(__cpuhp_state_add_instance);
 
 /**
- * __cpuhp_setup_state_mode_cpuslocked - Setup the callbacks for an hotplug machine state
+ * cpuhp_install_state_cpuslocked - Install hotplug callbacks and their boot policy
  * @state:		The state to setup
  * @name:		Name of the step
  * @invoke:		If true, the startup function is invoked for cpus where
@@ -3574,8 +4152,9 @@ EXPORT_SYMBOL_GPL(__cpuhp_state_add_instance);
  * @teardown:		teardown callback function
  * @multi_instance:	State is set up for multiple instances which get
  *			added afterwards.
- * @max_active:		If not 0, invoke the startup callback of an ONLINE state
- *			in the hotplug threads of up to @max_active CPUs at once
+ * @policy:		Execution policy for this step during grouped CPU bringup
+ * @commit_prefix:	Optional ordered part of the target-local STARTING callback
+ * @max_active:		Limit for concurrent replay on already-online CPUs; 0 for serial
  *
  * The caller needs to hold cpus read locked while calling this function.
  * Return:
@@ -3584,13 +4163,12 @@ EXPORT_SYMBOL_GPL(__cpuhp_state_add_instance);
  *      0 for all other states
  *   On failure: proper (negative) error code
  */
-static int
-__cpuhp_setup_state_mode_cpuslocked(enum cpuhp_state state, const char *name,
-				    bool invoke,
-				    int (*startup)(unsigned int cpu),
-				    int (*teardown)(unsigned int cpu),
-				    bool multi_instance,
-				    unsigned int max_active)
+static int cpuhp_install_state_cpuslocked(enum cpuhp_state state, const char *name,
+					  bool invoke, int (*startup)(unsigned int),
+					  int (*teardown)(unsigned int), bool multi_instance,
+					  enum cpuhp_boot_policy policy,
+					  void (*commit_prefix)(unsigned int),
+					  unsigned int max_active)
 {
 	int cpu, ret = 0;
 	bool dynstate;
@@ -3599,7 +4177,6 @@ __cpuhp_setup_state_mode_cpuslocked(enum cpuhp_state state, const char *name,
 
 	if (cpuhp_cb_check(state) || !name)
 		return -EINVAL;
-
 	if (max_active && (multi_instance || state <= CPUHP_AP_ONLINE))
 		return -EINVAL;
 
@@ -3614,7 +4191,11 @@ __cpuhp_setup_state_mode_cpuslocked(enum cpuhp_state state, const char *name,
 		ret = 0;
 	}
 
-	if (ret || !invoke || !startup)
+	if (ret)
+		goto out;
+	cpuhp_get_step(state)->bulk = policy;
+	cpuhp_get_step(state)->commit_prefix = commit_prefix;
+	if (!invoke || !startup)
 		goto out;
 
 	if (max_active && cpuhp_can_invoke_parallel(state)) {
@@ -3654,16 +4235,63 @@ out:
 	return ret;
 }
 
-int __cpuhp_setup_state_cpuslocked(enum cpuhp_state state,
-				   const char *name, bool invoke,
-				   int (*startup)(unsigned int cpu),
-				   int (*teardown)(unsigned int cpu),
+/**
+ * __cpuhp_setup_state_cpuslocked - Set up hotplug callbacks without a boot policy
+ * @state:		Hotplug state to register
+ * @name:		Name of the step
+ * @invoke:		Invoke @startup on CPUs that have reached @state
+ * @startup:		Startup callback
+ * @teardown:		Teardown callback
+ * @multi_instance:	Instances will be added to the state after registration
+ *
+ * Caller must hold the CPU hotplug read lock.
+ * Return: The allocated dynamic state, zero for a fixed state, or a negative errno.
+ */
+int __cpuhp_setup_state_cpuslocked(enum cpuhp_state state, const char *name, bool invoke,
+				   int (*startup)(unsigned int), int (*teardown)(unsigned int),
 				   bool multi_instance)
 {
-	return __cpuhp_setup_state_mode_cpuslocked(state, name, invoke, startup,
-						   teardown, multi_instance, 0);
+	return cpuhp_install_state_cpuslocked(state, name, invoke, startup, teardown,
+					      multi_instance, CPUHP_BULK_UNREVIEWED, NULL, 0);
 }
 EXPORT_SYMBOL(__cpuhp_setup_state_cpuslocked);
+
+int cpuhp_setup_state_boot(enum cpuhp_state state, const char *name, bool invoke,
+			   int (*startup)(unsigned int), int (*teardown)(unsigned int),
+			   enum cpuhp_boot_policy policy)
+{
+	int ret;
+
+	if ((unsigned int)policy > CPUHP_BULK_START_PMU_TAIL ||
+	    (policy == CPUHP_BULK_START_PMU_TAIL && state != CPUHP_AP_PERF_X86_STARTING) ||
+	    (policy == CPUHP_BULK_START_LOCAL && !cpuhp_is_atomic_state(state)))
+		return -EINVAL;
+	cpus_read_lock();
+	ret = cpuhp_install_state_cpuslocked(state, name, invoke, startup, teardown,
+					     false, policy, NULL, 0);
+	cpus_read_unlock();
+	return ret;
+}
+
+/*
+ * Outside a prefix, startup performs the whole operation. In a prefix it
+ * performs only its early part; notify_cpu_starting() calls commit_prefix
+ * at the original IRQ-off site. Install both halves under the registry lock.
+ */
+int __init cpuhp_setup_state_boot_prefix(enum cpuhp_state state, const char *name,
+					int (*startup)(unsigned int), int (*teardown)(unsigned int),
+					void (*commit_prefix)(unsigned int))
+{
+	int ret;
+
+	if (!cpuhp_is_atomic_state(state) || !startup || !commit_prefix)
+		return -EINVAL;
+	cpus_read_lock();
+	ret = cpuhp_install_state_cpuslocked(state, name, true, startup, teardown,
+					     false, CPUHP_BULK_START_LOCAL, commit_prefix, 0);
+	cpus_read_unlock();
+	return ret;
+}
 
 int __cpuhp_setup_state(enum cpuhp_state state,
 			const char *name, bool invoke,
@@ -3686,50 +4314,11 @@ int cpuhp_setup_state_parallel_cpuslocked(enum cpuhp_state state, const char *na
 					  int (*teardown)(unsigned int),
 					  unsigned int max_active)
 {
-	return __cpuhp_setup_state_mode_cpuslocked(state, name, true, startup, teardown,
-					      false,
+	return cpuhp_install_state_cpuslocked(state, name, true, startup, teardown,
+					      false, CPUHP_BULK_UNREVIEWED, NULL,
 					      max_active ?: UINT_MAX);
 }
 
-/**
- * cpuhp_setup_state_parallel - Setup ONLINE hotplug state callbacks and invoke
- *				@startup on the online CPUs in parallel
- * @state:	The ONLINE state for which the calls are installed
- * @name:	Name of the callback (will be used in debug output)
- * @startup:	startup callback function or NULL if not required
- * @teardown:	teardown callback function or NULL if not required
- * @max_active:	Maximum number of CPUs running @startup at the same time,
- *		0 for no limit
- *
- * Like cpuhp_setup_state(), but while the state is set up, @startup runs
- * at the same time in the hotplug threads of several of the online CPUs
- * which have reached @state, instead of one CPU after the other. @startup
- * still runs on the target CPU, but it has to cope with running
- * concurrently for other CPUs. @max_active limits the concurrency for
- * callbacks which contend on a common lock, e.g. when they create sysfs
- * files.
- *
- * If @startup fails on a CPU, no more CPUs are started once the failure is
- * seen, and the callbacks which are still running are waited for. Then
- * @teardown is invoked, one CPU at a time, for all the CPUs on which
- * @startup succeeded. Unlike with cpuhp_setup_state(), these can include
- * CPUs numbered higher than the one which failed. The error of the lowest
- * numbered CPU which failed is returned. As usual, a failing @startup has
- * to clean up after itself.
- *
- * If fewer than two CPUs have reached @state, or before the hotplug threads
- * are running, @startup is invoked one CPU after the other. Subsequent CPU
- * hotplug operations and the removal of the state invoke the callbacks as
- * usual.
- *
- * Only for single-instance states.
- *
- * Context: Process context. The caller must not hold cpu_hotplug_lock.
- * Return:
- *   On success: Positive state number if @state is CPUHP_AP_ONLINE_DYN;
- *               0 for all other ONLINE states
- *   On failure: proper (negative) error code
- */
 int cpuhp_setup_state_parallel(enum cpuhp_state state, const char *name,
 			       int (*startup)(unsigned int), int (*teardown)(unsigned int),
 			       unsigned int max_active)

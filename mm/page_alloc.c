@@ -6509,19 +6509,30 @@ static int page_alloc_cpu_online(unsigned int cpu)
 {
 	struct zone *zone;
 
+	if (cpuhp_in_boot_cohort(cpu))
+		return 0; /* Recompute from the published set, not a projected +1. */
 	for_each_populated_zone(zone)
 		zone_pcp_update(zone, 1);
 	return 0;
 }
 
+#ifdef CONFIG_HOTPLUG_PARALLEL
+void __init page_alloc_boot_cohort_done(void)
+{
+	struct zone *zone;
+
+	for_each_populated_zone(zone)
+		zone_pcp_update(zone, 0);
+}
+#endif
+
 void __init page_alloc_init_cpuhp(void)
 {
 	int ret;
 
-	ret = cpuhp_setup_state_nocalls(CPUHP_PAGE_ALLOC,
-					"mm/page_alloc:pcp",
-					page_alloc_cpu_online,
-					page_alloc_cpu_dead);
+	ret = cpuhp_setup_state_boot(CPUHP_PAGE_ALLOC, "mm/page_alloc:pcp", false,
+				     page_alloc_cpu_online, page_alloc_cpu_dead,
+				     CPUHP_BULK_ORDERED);
 	WARN_ON(ret < 0);
 }
 

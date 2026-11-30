@@ -917,6 +917,10 @@ struct x86_pmu {
 	 * CPU Hotplug hooks
 	 */
 	int		(*cpu_prepare)(int cpu);
+	bool		cpu_prepare_parallel;
+	bool		cpu_starting_pmu_tail;
+	/* Optional pre-topology work; cpu_starting remains the ordered tail. */
+	void		(*cpu_starting_local)(int cpu);
 	void		(*cpu_starting)(int cpu);
 	void		(*cpu_dying)(int cpu);
 	void		(*cpu_dead)(int cpu);

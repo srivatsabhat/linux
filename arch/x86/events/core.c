@@ -1869,10 +1869,20 @@ static int x86_pmu_online_cpu(unsigned int cpu)
 	return 0;
 }
 
-static int x86_pmu_starting_cpu(unsigned int cpu)
+static void x86_pmu_commit_starting(unsigned int cpu)
 {
 	if (x86_pmu.cpu_starting)
 		x86_pmu.cpu_starting(cpu);
+}
+
+static int x86_pmu_starting_cpu(unsigned int cpu)
+{
+	if (x86_pmu.cpu_starting_local) {
+		x86_pmu.cpu_starting_local(cpu);
+		if (cpuhp_in_starting_prefix(cpu))
+			return 0;
+	}
+	x86_pmu_commit_starting(cpu);
 	return 0;
 }
 
@@ -2156,6 +2166,8 @@ static void x86_pmu_free_hybrid(void)
 static int __init init_hw_perf_events(void)
 {
 	struct x86_pmu_quirk *quirk;
+	enum cpuhp_boot_policy prepare = CPUHP_BULK_ORDERED, start = CPUHP_BULK_ORDERED;
+	bool prefix = cpuhp_boot_starting_requested();
 	int err;
 
 	pr_info("Performance Events: ");
@@ -2239,19 +2251,30 @@ static int __init init_hw_perf_events(void)
 	 * Install callbacks. Core will call them for each online
 	 * cpu.
 	 */
-	err = cpuhp_setup_state(CPUHP_PERF_X86_PREPARE, "perf/x86:prepare",
-				x86_pmu_prepare_cpu, x86_pmu_dead_cpu);
+	if (prefix && (!x86_pmu.cpu_prepare || x86_pmu.cpu_prepare_parallel))
+		prepare = CPUHP_BULK_PARALLEL;
+	err = cpuhp_setup_state_boot(CPUHP_PERF_X86_PREPARE, "perf/x86:prepare", true,
+				     x86_pmu_prepare_cpu, x86_pmu_dead_cpu, prepare);
 	if (err)
 		goto pmi_unregister;
 
-	err = cpuhp_setup_state(CPUHP_AP_PERF_X86_STARTING,
-				"perf/x86:starting", x86_pmu_starting_cpu,
-				x86_pmu_dying_cpu);
+	if (prefix && x86_pmu.cpu_starting_local) {
+		err = cpuhp_setup_state_boot_prefix(CPUHP_AP_PERF_X86_STARTING, "perf/x86:starting",
+						    x86_pmu_starting_cpu, x86_pmu_dying_cpu,
+						    x86_pmu_commit_starting);
+	} else {
+		if (prefix && !x86_pmu.cpu_starting)
+			start = CPUHP_BULK_START_LOCAL;
+		else if (prefix && x86_pmu.cpu_starting_pmu_tail && !is_hybrid())
+			start = CPUHP_BULK_START_PMU_TAIL;
+		err = cpuhp_setup_state_boot(CPUHP_AP_PERF_X86_STARTING, "perf/x86:starting", true,
+					     x86_pmu_starting_cpu, x86_pmu_dying_cpu, start);
+	}
 	if (err)
 		goto out;
 
-	err = cpuhp_setup_state(CPUHP_AP_PERF_X86_ONLINE, "perf/x86:online",
-				x86_pmu_online_cpu, NULL);
+	err = cpuhp_setup_state_boot(CPUHP_AP_PERF_X86_ONLINE, "perf/x86:online", true,
+				     x86_pmu_online_cpu, NULL, CPUHP_BULK_PARALLEL);
 	if (err)
 		goto out1;
 

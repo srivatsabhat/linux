@@ -238,6 +238,21 @@ static int init_desc(struct irq_desc *desc, int irq, int node,
 
 static void irq_kobj_release(struct kobject *kobj);
 
+static bool managed_irq_seen;
+
+bool irq_may_have_managed_irqs(void)
+{
+	/*
+	 * Without reservation mode, irq_update_affinity_desc() can turn an
+	 * existing interrupt into a managed one under its descriptor lock.
+	 */
+	if (!IS_ENABLED(CONFIG_GENERIC_IRQ_RESERVATION_MODE))
+		return true;
+
+	lockdep_assert_held(&sparse_irq_lock);
+	return managed_irq_seen;
+}
+
 #ifdef CONFIG_SYSFS
 static struct kobject *irq_kobj_base;
 
@@ -528,6 +543,9 @@ static int alloc_descs(unsigned int start, unsigned int cnt, int node,
 		desc = alloc_desc(start + i, node, flags, mask, owner);
 		if (!desc)
 			goto err;
+		/* Sticky: a free or allocation rollback only causes an extra scan. */
+		if (flags & IRQD_AFFINITY_MANAGED)
+			managed_irq_seen = true;
 		irq_insert_desc(start + i, desc);
 		irq_sysfs_add(start + i, desc);
 		irq_add_debugfs_entry(start + i, desc);

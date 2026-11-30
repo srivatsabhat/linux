@@ -246,6 +246,48 @@ enum cpuhp_state {
 	CPUHP_ONLINE,
 };
 
+enum cpuhp_boot_policy {
+	CPUHP_BULK_UNREVIEWED,
+	CPUHP_BULK_ORDERED,
+	CPUHP_BULK_PARALLEL,
+	CPUHP_BULK_ONCE,
+	/* May execute its target-local prefix before x86 topology publication. */
+	CPUHP_BULK_START_LOCAL,
+	/* Ordered x86 PMU hook; only private hrtimer initialization may pass. */
+	CPUHP_BULK_START_PMU_TAIL,
+};
+
+int cpuhp_setup_state_boot(enum cpuhp_state state, const char *name, bool invoke,
+			   int (*startup)(unsigned int cpu), int (*teardown)(unsigned int cpu),
+			   enum cpuhp_boot_policy policy);
+int cpuhp_setup_state_boot_prefix(enum cpuhp_state state, const char *name,
+				 int (*startup)(unsigned int cpu),
+				 int (*teardown)(unsigned int cpu),
+				 void (*commit_prefix)(unsigned int cpu));
+struct cpumask;
+#ifdef CONFIG_HOTPLUG_PARALLEL
+bool cpuhp_in_boot_cohort(unsigned int cpu);
+bool cpuhp_in_boot_activation(unsigned int cpu);
+bool cpuhp_in_starting_prefix(unsigned int cpu);
+bool cpuhp_boot_starting_requested(void);
+void sched_commit_starting_prefix(unsigned int cpu);
+void hrtimers_commit_starting_prefix(unsigned int cpu);
+bool sched_prepare_boot_activation(const struct cpumask *cpus);
+void page_alloc_boot_cohort_done(void);
+bool workqueue_boot_cohort_begin(const struct cpumask *cpus);
+void workqueue_boot_cohort_done(const struct cpumask *cpus);
+#ifdef CONFIG_RELAY
+void relay_boot_cohort_published(const struct cpumask *cpus);
+#else
+static inline void relay_boot_cohort_published(const struct cpumask *cpus) { }
+#endif
+#else
+static inline bool cpuhp_in_boot_cohort(unsigned int cpu) { return false; }
+static inline bool cpuhp_in_boot_activation(unsigned int cpu) { return false; }
+static inline bool cpuhp_in_starting_prefix(unsigned int cpu) { return false; }
+static inline bool cpuhp_boot_starting_requested(void) { return false; }
+#endif
+
 int __cpuhp_setup_state(enum cpuhp_state state,	const char *name, bool invoke,
 			int (*startup)(unsigned int cpu),
 			int (*teardown)(unsigned int cpu), bool multi_instance);

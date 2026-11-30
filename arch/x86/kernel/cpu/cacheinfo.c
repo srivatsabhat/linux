@@ -812,9 +812,10 @@ static int __init cache_ap_register(void)
 	zalloc_cpumask_var(&cpu_cacheinfo_mask, GFP_KERNEL);
 	cpumask_set_cpu(smp_processor_id(), cpu_cacheinfo_mask);
 
-	cpuhp_setup_state_nocalls(CPUHP_AP_CACHECTRL_STARTING,
-				  "x86/cachectrl:starting",
-				  cache_ap_online, cache_ap_offline);
+	cpuhp_setup_state_boot(CPUHP_AP_CACHECTRL_STARTING, "x86/cachectrl:starting", false,
+			       cache_ap_online, cache_ap_offline,
+			       cache_aps_delayed_init || !memory_caching_control ?
+			       CPUHP_BULK_START_LOCAL : CPUHP_BULK_UNREVIEWED);
 	return 0;
 }
 early_initcall(cache_ap_register);

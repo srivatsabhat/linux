@@ -948,10 +948,10 @@ static int kthreads_online_cpu(unsigned int cpu)
 	return kthreads_update_affinity(false);
 }
 
-static int kthreads_init(void)
+static int __init kthreads_init(void)
 {
-	return cpuhp_setup_state(CPUHP_AP_KTHREADS_ONLINE, "kthreads:online",
-				kthreads_online_cpu, NULL);
+	return cpuhp_setup_state_boot(CPUHP_AP_KTHREADS_ONLINE, "kthreads:online", true,
+				     kthreads_online_cpu, NULL, CPUHP_BULK_ONCE);
 }
 early_initcall(kthreads_init);
 

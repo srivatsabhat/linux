@@ -26,6 +26,16 @@
 static DEFINE_MUTEX(relay_channels_mutex);
 static LIST_HEAD(relay_channels);
 
+#ifdef CONFIG_HOTPLUG_PARALLEL
+static struct cpumask relay_cohort_prepared;
+
+void __init relay_boot_cohort_published(const struct cpumask *cpus)
+{
+	guard(mutex)(&relay_channels_mutex);
+	cpumask_andnot(&relay_cohort_prepared, &relay_cohort_prepared, cpus);
+}
+#endif
+
 /*
  * fault() vm_op implementation for relay file mapping.
  */
@@ -434,23 +444,32 @@ static void relay_close_buf(struct rchan_buf *buf)
 	kref_put(&buf->kref, relay_remove_buf);
 }
 
+static bool relay_ensure_cpu_buf(struct rchan *chan, unsigned int cpu)
+{
+	struct rchan_buf **slot = per_cpu_ptr(chan->buf, cpu);
+
+	lockdep_assert_held(&relay_channels_mutex);
+	if (!*slot)
+		*slot = relay_open_buf(chan, cpu);
+	return *slot != NULL;
+}
+
 int relay_prepare_cpu(unsigned int cpu)
 {
 	struct rchan *chan;
-	struct rchan_buf *buf;
 
 	mutex_lock(&relay_channels_mutex);
 	list_for_each_entry(chan, &relay_channels, list) {
-		if (*per_cpu_ptr(chan->buf, cpu))
-			continue;
-		buf = relay_open_buf(chan, cpu);
-		if (!buf) {
+		if (!relay_ensure_cpu_buf(chan, cpu)) {
 			pr_err("relay: cpu %d buffer creation failed\n", cpu);
 			mutex_unlock(&relay_channels_mutex);
 			return -ENOMEM;
 		}
-		*per_cpu_ptr(chan->buf, cpu) = buf;
 	}
+#ifdef CONFIG_HOTPLUG_PARALLEL
+	if (cpuhp_in_boot_cohort(cpu))
+		cpumask_set_cpu(cpu, &relay_cohort_prepared);
+#endif
 	mutex_unlock(&relay_channels_mutex);
 	return 0;
 }
@@ -514,11 +533,18 @@ struct rchan *relay_open(const char *base_filename,
 
 	mutex_lock(&relay_channels_mutex);
 	for_each_online_cpu(i) {
-		buf = relay_open_buf(chan, i);
-		if (!buf)
+		if (!relay_ensure_cpu_buf(chan, i))
 			goto free_bufs;
-		*per_cpu_ptr(chan->buf, i) = buf;
 	}
+#ifdef CONFIG_HOTPLUG_PARALLEL
+	/* A target can finish relay preparation before its online bit is set. */
+	if (unlikely(system_state < SYSTEM_RUNNING)) {
+		for_each_cpu(i, &relay_cohort_prepared) {
+			if (!relay_ensure_cpu_buf(chan, i))
+				goto free_bufs;
+		}
+	}
+#endif
 	list_add(&chan->list, &relay_channels);
 	mutex_unlock(&relay_channels_mutex);
 

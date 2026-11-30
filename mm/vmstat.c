@@ -2300,9 +2300,11 @@ void __init init_mm_internals(void)
 	if (ret < 0)
 		pr_err("vmstat: failed to register 'dead' hotplug state\n");
 
-	ret = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN, "mm/vmstat:online",
-					vmstat_cpu_online,
-					vmstat_cpu_down_prep);
+	/* smp_init() precedes the late threshold refresh; N_CPU is an atomic bit. */
+	ret = cpuhp_setup_state_boot(CPUHP_AP_ONLINE_DYN, "mm/vmstat:online", false,
+				     vmstat_cpu_online, vmstat_cpu_down_prep,
+				     cpuhp_boot_starting_requested() ?
+				     CPUHP_BULK_PARALLEL : CPUHP_BULK_ORDERED);
 	if (ret < 0)
 		pr_err("vmstat: failed to register 'online' hotplug state\n");
 
