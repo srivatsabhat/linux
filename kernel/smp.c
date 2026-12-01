@@ -1174,6 +1174,40 @@ static struct {
 	bool bad;
 } boot_pass __initdata;
 
+static struct {
+	u64 launch, watchdog, topology, nmi, announce, cache;
+	bool bad, tail;
+} row_pass __initdata;
+
+void __init smp_boot_row_span(bool watchdog, u64 start, u64 end)
+{
+	if (!boot_wall)
+		return;
+	if (!start || end < start) {
+		row_pass.bad = true;
+		return;
+	}
+	if (watchdog)
+		row_pass.watchdog += end - start;
+	else
+		row_pass.launch += end - start;
+}
+
+void __init smp_boot_tail_stamps(u64 start, u64 topology, u64 nmi, u64 announce, u64 end)
+{
+	if (!boot_wall)
+		return;
+	if (!start || start > topology || topology > nmi || nmi > announce || announce > end) {
+		row_pass.bad = true;
+		return;
+	}
+	row_pass.topology = topology - start;
+	row_pass.nmi = nmi - topology;
+	row_pass.announce = announce - nmi;
+	row_pass.cache = end - announce;
+	row_pass.tail = true;
+}
+
 void __init smp_boot_group_stamps(u64 native, u64 publish, u64 rows, u64 end)
 {
 	if (!boot_wall)
@@ -1228,6 +1262,10 @@ void __init smp_init(void)
 				idle - start, prepared - idle, brought - prepared, end - brought,
 				boot_pass.groups, boot_pass.native, boot_pass.publish,
 				boot_pass.rows);
+		if (boot_pass.groups && !boot_pass.bad && row_pass.tail && !row_pass.bad)
+			pr_info("CPUHP row parts: launch_ns=%llu watchdog_ns=%llu topology_ns=%llu nmi_ns=%llu announce_ns=%llu cache_ns=%llu\n",
+				row_pass.launch, row_pass.watchdog, row_pass.topology,
+				row_pass.nmi, row_pass.announce, row_pass.cache);
 	}
 }
 

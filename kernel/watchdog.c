@@ -33,6 +33,8 @@
 
 #include <asm/irq_regs.h>
 
+#include "boot-prep.h"
+
 static DEFINE_MUTEX(watchdog_mutex);
 
 #if defined(CONFIG_HARDLOCKUP_DETECTOR) || defined(CONFIG_HARDLOCKUP_DETECTOR_SPARC64)
@@ -910,6 +912,17 @@ static enum hrtimer_restart watchdog_timer_fn(struct hrtimer *hrtimer)
 	return HRTIMER_RESTART;
 }
 
+static DEFINE_MUTEX(boot_hard_register_mutex);
+
+int __init watchdog_boot_action(unsigned int cpu)
+{
+	/* Reconfiguration holds cpus_read_lock() while replacing the allowed mask. */
+	lockdep_assert_cpus_held();
+	if (!cpumask_test_cpu(cpu, &watchdog_allowed_mask))
+		return 0;
+	return (watchdog_enabled & WATCHDOG_HARDLOCKUP_ENABLED) ? 2 : 1;
+}
+
 static void watchdog_enable(unsigned int cpu)
 {
 	struct hrtimer *hrtimer = this_cpu_ptr(&watchdog_hrtimer);
@@ -931,8 +944,15 @@ static void watchdog_enable(unsigned int cpu)
 	/* Initialize timestamp */
 	update_touch_ts();
 	/* Enable the hardlockup detector */
-	if (watchdog_enabled & WATCHDOG_HARDLOCKUP_ENABLED)
-		watchdog_hardlockup_enable(cpu);
+	if (watchdog_enabled & WATCHDOG_HARDLOCKUP_ENABLED) {
+		if (unlikely(cpuhp_boot_wd_guard(cpu))) {
+			/* Buddy registration and backend setup may update shared state. */
+			guard(mutex)(&boot_hard_register_mutex);
+			watchdog_hardlockup_enable(cpu);
+		} else {
+			watchdog_hardlockup_enable(cpu);
+		}
+	}
 }
 
 static void watchdog_disable(unsigned int cpu)

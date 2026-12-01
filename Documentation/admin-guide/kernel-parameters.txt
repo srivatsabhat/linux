@@ -1067,6 +1067,15 @@ Kernel parameters
 			STARTING prefixes and independent ONLINE callbacks across
 			targets, coalescing mask-wide updates. Default: disabled.
 
+	cpuhp.rowflow=	[X86-64,EARLY] With pubflow enabled, run watchdog setup
+			on its own CPU, guard shared hard-detector registration,
+			and avoid a thread wakeup for excluded CPUs. Recheck
+			ready work at most four new posts apart; do not limit
+			the number of outstanding jobs to four. Fully ONLINE
+			CPUs may stage eligible future targets before the group
+			joins. Does not change runtime hotplug or watchdog policy.
+			Format: <bool>. Default: disabled.
+
 	cpuhp.pubflow=	[X86-64,EARLY] With combined bring-up and per-target
 			identity discovery enabled, grant a group of ready CPUs
 			without waiting for each CPU to finish. Only the CPU

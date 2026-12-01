@@ -1679,12 +1679,18 @@ void __init native_smp_prepare_boot_cpu(void)
 
 void __init native_smp_cpus_done(unsigned int max_cpus)
 {
+	u64 start = smp_boot_stamp(), topology, nmi, announce;
+
 	pr_debug("Boot done\n");
 
 	build_sched_topology();
+	topology = smp_boot_stamp();
 	nmi_selftest();
+	nmi = smp_boot_stamp();
 	impress_friends();
+	announce = smp_boot_stamp();
 	cache_aps_init();
+	smp_boot_tail_stamps(start, topology, nmi, announce, smp_boot_stamp());
 }
 
 /* correctly size the local cpu masks */

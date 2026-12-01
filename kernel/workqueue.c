@@ -7130,6 +7130,16 @@ bool __init workqueue_boot_cohort_begin(const struct cpumask *cpus)
 	return true;
 }
 
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+void __init workqueue_boot_cohort_unadmit(unsigned int cpu)
+{
+	/* A failed prefix did not complete WQ ONLINE. No rebind is still in flight. */
+	lockdep_assert_held(&wq_pool_mutex);
+	lockdep_assert_held(&wq_pool_attach_mutex);
+	cpumask_clear_cpu(cpu, wq_online_cpumask);
+}
+#endif
+
 void __init workqueue_boot_cohort_done(const struct cpumask *cpus)
 {
 	struct worker_pool *pool;

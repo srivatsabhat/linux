@@ -48,6 +48,7 @@ extern unsigned int  softlockup_panic;
 
 extern int lockup_detector_online_cpu(unsigned int cpu);
 extern int lockup_detector_offline_cpu(unsigned int cpu);
+int __init watchdog_boot_action(unsigned int cpu);
 #else /* CONFIG_SOFTLOCKUP_DETECTOR */
 static inline void touch_softlockup_watchdog_sched(void) { }
 static inline void touch_softlockup_watchdog(void) { }
@@ -56,6 +57,7 @@ static inline void touch_all_softlockup_watchdogs(void) { }
 
 #define lockup_detector_online_cpu	NULL
 #define lockup_detector_offline_cpu	NULL
+static inline int watchdog_boot_action(unsigned int cpu) { return 0; }
 #endif /* CONFIG_SOFTLOCKUP_DETECTOR */
 
 #ifdef CONFIG_DETECT_HUNG_TASK

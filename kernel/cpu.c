@@ -78,6 +78,8 @@ struct combined_prefix_sample {
  * @boot_group:	Boot group identifier used in trace records
  * @prefix_limit:	Last STARTING state included in the target-local prefix
  * @boot_assets:	Resources staged for this CPU's PREPARE callbacks, or NULL
+ * @wd_guard:	Serialize this CPU's hardlockup detector setup during boot
+ * @row_notify:	Wake the row coordinator when this AP's posted work completes
  * @boot_parent_plus_one:	SMT primary CPU number plus one, or zero if none
  * @prefix_sample:	Optional trace record for prefix execution and ordered commit
  * @local:	Optional trace record for AP-local startup before the ordered grant
@@ -125,6 +127,7 @@ struct cpuhp_cpu_state {
 #endif
 #ifdef HAVE_CPUHP_BOOT_PREFETCH
 	struct boot_prep_assets *boot_assets;
+	bool wd_guard, row_notify;
 	unsigned int boot_parent_plus_one;
 	struct combined_prefix_sample *prefix_sample;
 	struct {
@@ -558,6 +561,12 @@ bool cpuhp_boot_pipeline __read_mostly;
 static atomic_t boot_local_seq = ATOMIC_INIT(0);
 static atomic_t boot_callback_seq = ATOMIC_INIT(0);
 static atomic_t pub_seq = ATOMIC_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(row_wait);
+
+bool cpuhp_boot_wd_guard(unsigned int cpu)
+{
+	return READ_ONCE(per_cpu(cpuhp_state, cpu).wd_guard);
+}
 
 void cpuhp_pub_mark(struct x86_pub_target *p, unsigned int edge)
 {
@@ -1575,8 +1584,16 @@ end:
 	lockdep_release_cpus_lock();
 
 	if (!st->should_run) {
+#ifdef HAVE_X86_BOOT_DISCOVERY
+		bool notify = READ_ONCE(st->row_notify);
+#endif
+
 		finish_mark(st, FT_ACK);
 		complete_ap_thread(st, bringup);
+#ifdef HAVE_X86_BOOT_DISCOVERY
+		if (unlikely(notify) && wq_has_sleeper(&row_wait))
+			wake_up(&row_wait);
+#endif
 	}
 }
 
@@ -2373,6 +2390,14 @@ static int __init parse_pubflow(char *arg)
 }
 early_param("cpuhp.pubflow", parse_pubflow);
 
+static bool row_requested __initdata;
+
+static int __init parse_rowflow(char *arg)
+{
+	return arg ? kstrtobool(arg, &row_requested) : -EINVAL;
+}
+early_param("cpuhp.rowflow", parse_rowflow);
+
 #ifdef CONFIG_PROVE_LOCKING
 /* Exercise boot rollback after a complete group has passed ONLINE_IDLE. */
 static bool pub_test_fail __initdata;
@@ -2396,7 +2421,7 @@ struct boot_send {
 	unsigned int cpu, owner;
 	int result;
 	u64 end;
-	bool queued, wrong_owner, combined;
+	bool queued, wrong_owner, combined, probe, completed;
 };
 
 #define BOOT_READY_BURST 4
@@ -2411,8 +2436,9 @@ struct boot_stage {
 	struct boot_prep_assets assets;
 	struct x86_pub_target *pub;
 	const struct boot_rb_shape *rings;
-	unsigned int nr_rings, cpu, owner;
-	bool queued;
+	unsigned int nr_rings, cpu, owner, helper_group, useful_seq;
+	unsigned int *terminal;
+	bool queued, useful, before_terminal;
 };
 
 struct boot_stage_stats {
@@ -2436,11 +2462,38 @@ struct boot_ready {
 	struct x86_pub_target *pub;
 	unsigned int pub_groups, pub_targets, pub_caps, pub_vps;
 	bool pub_group, pub_hv;
+	unsigned int *group_end;
+	struct cpumask *source, *selected;
+	struct boot_rb_shape *stage_rings;
+	unsigned int nr_rings;
+	unsigned int wd[3], checks, max_posts, early_online, jobs, early_jobs;
+	unsigned int native_checks, native_services;
+	bool flow, native_look, local_pending;
+	u64 local_start;
 	unsigned int row_targets, sibling_checks, max_stages;
 	bool combined, prefer_sibling;
 	unsigned int early, direct_errors;
 	bool busy, no_worker;
 };
+
+enum row_action {
+	ROW_SKIP = 1, ROW_LOCAL, ROW_GUARDED, ROW_POST, ROW_ONLINE,
+	ROW_QUEUE, ROW_WORK, ROW_END, ROW_CHECK, ROW_NATIVE_CHECK, ROW_NATIVE_SERVICE,
+};
+
+static atomic_t row_seq __initdata = ATOMIC_INIT(0);
+
+static unsigned int __init row_event(unsigned int group, unsigned int cpu,
+				     enum row_action op, unsigned int value)
+{
+	unsigned int seq;
+
+	if (!trace_cpuhp_rowflow_enabled())
+		return 0;
+	seq = atomic_inc_return(&row_seq);
+	trace_cpuhp_rowflow(group, cpu, op, value, seq);
+	return seq;
+}
 
 static int __init boot_ready_up(unsigned int cpu, enum cpuhp_state goal)
 {
@@ -2529,6 +2582,9 @@ static void __init boot_native_send(struct work_struct *work)
 		trace_cpuhp_ready_send(tx->cpu, false, tx->result);
 	}
 	migrate_enable();
+	if (tx->probe)
+		/* Hand the dispatcher this operation's result without waiting for other sends. */
+		smp_store_release(&tx->completed, true);
 }
 
 static struct boot_rb_shape *__init boot_ring_shapes(unsigned int *nr)
@@ -2585,6 +2641,12 @@ static void __init boot_stage_work(struct work_struct *work)
 		trace_rb_prefetch_cpu(cpu, s->rings[i].node, s->rings[i].pages, a);
 #endif
 	trace_cpuhp_ready_stage(cpu, false, a->nthreads, a->nbuffers, a->nworkers, a->ncsd);
+	if (s->helper_group && (a->nthreads || a->nbuffers || a->nworkers || a->ncsd)) {
+		s->useful = true;
+		s->useful_seq = row_event(s->helper_group, cpu, ROW_WORK, s->owner);
+		/* Read-only on remote CPUs. The BP closes this group's helper window once. */
+		s->before_terminal = !smp_load_acquire(s->terminal);
+	}
 out:
 	migrate_enable();
 }
@@ -2604,6 +2666,27 @@ static void __init boot_stage_discard(struct boot_stage *s)
  * remote allocations first; consume them at their usual callback positions.
  * Never let a scratch object or its registration pointer escape this window.
  */
+static void __init boot_stage_init(struct boot_ready *ctx, struct boot_stage *s,
+				   unsigned int cpu, unsigned int owner)
+{
+	*s = (struct boot_stage){ .cpu = cpu, .owner = owner,
+				  .rings = ctx->stage_rings, .nr_rings = ctx->nr_rings,
+				  .pub = ctx->pub_hv ? &ctx->pub[cpu] : NULL };
+	if (s->pub)
+		s->pub->cpu = cpu;
+	INIT_LIST_HEAD(&s->assets.threads);
+	INIT_LIST_HEAD(&s->assets.workers);
+	INIT_LIST_HEAD(&s->assets.buffers);
+}
+
+static void __init boot_stage_queue(struct boot_ready *ctx, struct boot_stage *s)
+{
+	INIT_WORK(&s->work, boot_stage_work);
+	s->queued = queue_work_on(s->owner, ctx->send_wq, &s->work);
+	if (WARN_ON_ONCE(!s->queued))
+		panic("CPUHP prep: duplicate helper work for CPU%u", s->cpu);
+}
+
 static struct boot_rb_shape *__init
 boot_stage_start(struct boot_ready *ctx, const struct cpumask *launches,
 		 const struct cpumask *owners, unsigned int width)
@@ -2613,9 +2696,11 @@ boot_stage_start(struct boot_ready *ctx, const struct cpumask *launches,
 	unsigned int cpu, i = 0, nr_rings = 0;
 
 	rings = boot_ring_shapes(&nr_rings);
+	ctx->stage_rings = rings;
+	ctx->nr_rings = nr_rings;
 	cpumask_copy(&avail, owners);
 	for_each_cpu(cpu, launches) {
-		struct boot_stage *s = &ctx->stages[i];
+		struct boot_stage *s = &ctx->stages[ctx->flow ? cpu : i];
 		int node = cpu_to_node(cpu);
 		unsigned int owner = nr_cpu_ids;
 
@@ -2627,23 +2712,12 @@ boot_stage_start(struct boot_ready *ctx, const struct cpumask *launches,
 			owner = cpumask_next_wrap(ctx->cursor, &avail);
 		ctx->cursor = owner;
 		cpumask_clear_cpu(owner, &avail);
-		*s = (struct boot_stage){ .cpu = cpu, .owner = owner,
-					  .rings = rings, .nr_rings = nr_rings,
-					  .pub = ctx->pub_hv ? &ctx->pub[cpu] : NULL };
-		if (s->pub)
-			s->pub->cpu = cpu;
-		INIT_LIST_HEAD(&s->assets.threads);
-		INIT_LIST_HEAD(&s->assets.workers);
-		INIT_LIST_HEAD(&s->assets.buffers);
+		boot_stage_init(ctx, s, cpu, owner);
 		if (owner != get_boot_cpu_id() &&
 		    per_cpu(cpuhp_state, cpu).state == CPUHP_OFFLINE &&
 		    per_cpu(cpuhp_state, cpu).fail == CPUHP_INVALID &&
-		    !cpu_hotplug_disabled && cpu_present(cpu) && cpu_bootable(cpu)) {
-			INIT_WORK(&s->work, boot_stage_work);
-			s->queued = queue_work_on(owner, ctx->send_wq, &s->work);
-			if (WARN_ON_ONCE(!s->queued))
-				panic("CPUHP prep: duplicate helper work for CPU%u", cpu);
-		}
+		    !cpu_hotplug_disabled && cpu_present(cpu) && cpu_bootable(cpu))
+			boot_stage_queue(ctx, s);
 		if (++i == width)
 			break;
 	}
@@ -2820,12 +2894,170 @@ static void __init combined_shared(unsigned int cpu, enum cpuhp_state goal)
 	combined_event(cpu, st->boot_group, goal, COMBINED_SHARED);
 }
 
+static void __init combined_done(unsigned int cpu)
+{
+	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+
+	if (WARN_ON_ONCE(!cpu_active(cpu) || st->state != CPUHP_AP_ACTIVE))
+		panic("CPUHP combined: CPU%u incomplete publication", cpu);
+	st->state = st->target = CPUHP_ONLINE;
+	combined_event(cpu, st->boot_group, CPUHP_ONLINE, COMBINED_DONE);
+}
+
+/* The next target's scratch is private; its normal KICK still owns publication. */
+static void __init row_offer_helper(struct boot_ready *ctx, unsigned int owner)
+{
+	struct boot_stage *s;
+	unsigned int cpu;
+
+	if (!ctx->source || !ctx->selected)
+		return;
+	cpu = cpumask_first(ctx->source);
+	if (cpu >= nr_cpu_ids && ctx->waiting && ctx->native_look) {
+		for_each_cpu(cpu, ctx->waiting)
+			if (boot_parent_ready(cpu))
+				break;
+	}
+	if (cpu >= nr_cpu_ids || !cpu_present(cpu) || !cpu_bootable(cpu) ||
+	    !boot_parent_ready(cpu) || per_cpu(cpuhp_state, cpu).state != CPUHP_OFFLINE ||
+	    per_cpu(cpuhp_state, cpu).fail != CPUHP_INVALID)
+		return;
+	cpumask_clear_cpu(cpu, ctx->source);
+	if (ctx->waiting)
+		cpumask_clear_cpu(cpu, ctx->waiting);
+	cpumask_set_cpu(cpu, ctx->selected);
+	ctx->max_stages = max(ctx->max_stages, cpumask_weight(ctx->selected));
+	s = &ctx->stages[cpu];
+	boot_stage_init(ctx, s, cpu, owner);
+	s->helper_group = ctx->groups;
+	s->terminal = &ctx->group_end[ctx->groups];
+	row_event(ctx->groups, cpu, ROW_QUEUE, owner);
+	boot_stage_queue(ctx, s);
+}
+
+static bool __init row_has_ack(const struct cpumask *pending)
+{
+	unsigned int cpu;
+
+	for_each_cpu(cpu, pending)
+		if (completion_done(&per_cpu(cpuhp_state, cpu).done_up))
+			return true;
+	return false;
+}
+
+static void __init row_reap(struct boot_ready *ctx, struct cpumask *pending,
+			    unsigned int posted, bool terminal, bool launching)
+{
+	unsigned int cpu;
+
+	ctx->checks++;
+	ctx->max_posts = max(ctx->max_posts, posted);
+	row_event(ctx->groups, 0, ROW_CHECK, posted);
+	for_each_cpu(cpu, pending) {
+		struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+
+		if (!try_wait_for_completion(&st->done_up))
+			continue;
+		cpumask_clear_cpu(cpu, pending);
+		WRITE_ONCE(st->row_notify, false);
+		if (!terminal || st->result)
+			continue;
+		combined_done(cpu);
+		ctx->early_online += launching;
+		row_event(ctx->groups, cpu, ROW_ONLINE, launching);
+		row_offer_helper(ctx, cpu);
+	}
+}
+
+/*
+ * Fuse allowed watchdog timer setup with the target's next WQ callback only
+ * when WQ has pinned its membership and no hard-backend registration can
+ * acquire unrelated locks. The mask-wide WQ update still needs its join.
+ */
+static void __init row_dispatch(struct boot_ready *ctx, struct cpumask *members,
+				struct cpumask *failed, enum cpuhp_state prev,
+				enum cpuhp_state goal, bool watchdog, bool rebind)
+{
+	static struct cpumask pending __initdata;
+	bool terminal = goal == CPUHP_AP_ACTIVE;
+	unsigned int cpu, posts = 0, left = cpumask_weight(members);
+
+	cpumask_clear(&pending);
+	for_each_cpu(cpu, members) {
+		struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+
+		left--;
+		if (watchdog) {
+			int action = watchdog_boot_action(cpu);
+
+			/* Do not elide a requested failure via a no-op commit. */
+			if (!action && st->fail == CPUHP_AP_WATCHDOG_ONLINE)
+				action = 1;
+			ctx->wd[action]++;
+			row_event(ctx->groups, cpu, ROW_SKIP + action, 0);
+			WRITE_ONCE(st->wd_guard, action == 2);
+			if (!action) {
+				combined_shared(cpu, CPUHP_AP_WATCHDOG_ONLINE);
+				if (goal == CPUHP_AP_WATCHDOG_ONLINE)
+					continue;
+			}
+		}
+		cpuhp_set_state(cpu, st, goal);
+		cpumask_set_cpu(cpu, &pending);
+		WRITE_ONCE(st->row_notify, true);
+		if (terminal)
+			row_event(ctx->groups, cpu, ROW_POST, 0);
+		cpuhp_post_ap(st);
+		if (++posts == BOOT_READY_BURST) {
+			row_reap(ctx, &pending, posts, terminal, !!left);
+			posts = 0;
+		}
+	}
+	if (posts)
+		row_reap(ctx, &pending, posts, terminal, false);
+	while (!cpumask_empty(&pending)) {
+		wait_event(row_wait, row_has_ack(&pending));
+		row_reap(ctx, &pending, 0, terminal, false);
+	}
+	if (rebind) {
+		static struct cpumask rebound __initdata;
+
+		/* No callback can still be using the original cohort mask. */
+		cpumask_copy(&rebound, members);
+		for_each_cpu(cpu, members) {
+			if (!per_cpu(cpuhp_state, cpu).result)
+				continue;
+			workqueue_boot_cohort_unadmit(cpu);
+			cpumask_clear_cpu(cpu, &rebound);
+		}
+		workqueue_boot_cohort_done(&rebound);
+	}
+	for_each_cpu(cpu, members) {
+		struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+
+		WRITE_ONCE(st->wd_guard, false);
+		if (st->result) {
+			cpuhp_reset_state(cpu, st, prev);
+			__cpuhp_kick_ap(st);
+			cpumask_set_cpu(cpu, failed);
+			cpumask_clear_cpu(cpu, members);
+		}
+	}
+	if (terminal) {
+		unsigned int seq = row_event(ctx->groups, 0, ROW_END, 0);
+
+		/* Pair with the helper's read after real resource allocation. */
+		smp_store_release(&ctx->group_end[ctx->groups], seq ? seq : 1);
+	}
+}
+
 /*
  * The controller retains the writer. Each AP runs its callbacks on its own
  * hotplug thread. A successful shared update covers only this fixed mask.
  * Drain every outstanding invocation before rollback or releasing the mask.
  */
-static void __init combined_online(struct cpumask *members, struct cpumask *failed,
+static void __init combined_online(struct boot_ready *ctx, struct cpumask *members,
+				   struct cpumask *failed,
 				   enum cpuhp_state boundary)
 {
 	enum cpuhp_state i;
@@ -2837,10 +3069,33 @@ static void __init combined_online(struct cpumask *members, struct cpumask *fail
 		enum cpuhp_state goal = i, prev;
 		unsigned int elected = nr_cpu_ids;
 		bool rebind = false;
+		u64 watch = 0;
 
 		if (cpuhp_step_empty(true, s))
 			continue;
 		prev = per_cpu(cpuhp_state, cpumask_first(members)).state;
+		if (i == CPUHP_AP_WATCHDOG_ONLINE &&
+		    s->startup.single == lockup_detector_online_cpu) {
+			watch = smp_boot_stamp();
+			if (ctx->flow && ctx->pub_group) {
+				struct cpuhp_step *wq = cpuhp_get_step(CPUHP_AP_WORKQUEUE_ONLINE);
+				bool can_fuse = !wq->multi_instance &&
+					wq->startup.single == workqueue_online_cpu &&
+					CPUHP_AP_WATCHDOG_ONLINE + 1 == CPUHP_AP_WORKQUEUE_ONLINE;
+
+				for_each_cpu(cpu, members)
+					if (watchdog_boot_action(cpu) == 2)
+						can_fuse = false;
+				if (can_fuse && workqueue_boot_cohort_begin(members)) {
+					rebind = true;
+					goal = CPUHP_AP_WORKQUEUE_ONLINE;
+				}
+				row_dispatch(ctx, members, failed, prev, goal, true, rebind);
+				smp_boot_row_span(true, watch, smp_boot_stamp());
+				i = goal;
+				continue;
+			}
+		}
 		if (i == CPUHP_AP_IRQ_AFFINITY_ONLINE && s->startup.single == irq_affinity_online_cpu) {
 			irq_lock_sparse();
 			if (!irq_may_have_managed_irqs()) {
@@ -2866,6 +3121,10 @@ static void __init combined_online(struct cpumask *members, struct cpumask *fail
 			for_each_cpu(cpu, members)
 				WRITE_ONCE(per_cpu(cpuhp_state, cpu).activation, true);
 			policy = CPUHP_BULK_PARALLEL;
+			if (ctx->flow && ctx->pub_group) {
+				row_dispatch(ctx, members, failed, prev, goal, false, false);
+				continue;
+			}
 		}
 		for_each_cpu(cpu, members) {
 			struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
@@ -2900,15 +3159,15 @@ static void __init combined_online(struct cpumask *members, struct cpumask *fail
 				}
 			}
 		}
+		if (watch)
+			smp_boot_row_span(true, watch, smp_boot_stamp());
 		i = goal;
 	}
 	for_each_cpu(cpu, members) {
 		struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
 
-		if (WARN_ON_ONCE(!cpu_active(cpu) || st->state != CPUHP_AP_ACTIVE))
-			panic("CPUHP combined: CPU%u incomplete publication", cpu);
-		st->state = st->target = CPUHP_ONLINE;
-		combined_event(cpu, st->boot_group, CPUHP_ONLINE, COMBINED_DONE);
+		if (st->state != CPUHP_ONLINE)
+			combined_done(cpu);
 	}
 }
 
@@ -3062,12 +3321,13 @@ group_online:
 #ifdef CONFIG_PROVE_LOCKING
 	if (pub_test_fail && ctx->pub_group && cpumask_weight(&members) > 1) {
 		cpu = cpumask_last(&members);
-		per_cpu(cpuhp_state, cpu).fail = CPUHP_AP_RANDOM_ONLINE;
+		per_cpu(cpuhp_state, cpu).fail = ctx->flow ?
+			CPUHP_AP_WATCHDOG_ONLINE : CPUHP_AP_RANDOM_ONLINE;
 		pub_test_fail = false;
 		pr_info("CPUHP publication test: injecting one ONLINE failure on CPU%u\n", cpu);
 	}
 #endif
-	combined_online(&members, failed, boundary);
+	combined_online(ctx, &members, failed, boundary);
 	for (i = 0; i < ctx->nr_group; i++) {
 		struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, ctx->group[i]);
 
@@ -3079,6 +3339,84 @@ group_online:
 	smp_boot_group_stamps(native, publish, rows, smp_boot_stamp());
 }
 
+static void __init boot_collect_send(struct boot_ready *ctx, unsigned int cpu,
+				     struct cpumask *pending, struct cpumask *senders,
+				     u64 *last_send)
+{
+	struct boot_send *tx = &ctx->tx[cpu];
+
+	if (tx->wrong_owner) {
+		/* The worker did not touch the APIC. This is not a second IPI. */
+		pr_warn_once("CPUHP ready: sender affinity unavailable; using BP\n");
+		tx->owner = get_boot_cpu_id();
+		boot_native_send(&tx->work);
+	}
+	if (tx->result || tx->wrong_owner)
+		panic("CPUHP ready: CPU%u send unconfirmed (%d); no retry", cpu, tx->result);
+	*last_send = max(*last_send, tx->end);
+	cpumask_set_cpu(tx->owner, senders);
+	per_cpu(cpuhp_state, cpu).state = CPUHP_BP_KICK_AP;
+	cpumask_set_cpu(cpu, pending);
+}
+
+static void __init row_finish_ready(struct boot_ready *ctx, struct cpumask *failed, u64 *launch)
+{
+	if (!cpumask_empty(ctx->selected) || !cpumask_empty(ctx->source) ||
+	    (ctx->waiting && !cpumask_empty(ctx->waiting)))
+		ctx->early += ctx->nr_group;
+	boot_local_join(ctx);
+	combined_finish(ctx, failed, ctx->local_start, smp_boot_stamp());
+	ctx->local_pending = false;
+	*launch = smp_boot_stamp();
+}
+
+static void __init row_native_probe(struct boot_ready *ctx, struct cpumask *batch,
+				    struct cpumask *pending, struct cpumask *senders,
+				    struct cpumask *failed, struct cpumask *retire,
+				    unsigned int posts, u64 *last_send, u64 *launch)
+{
+	unsigned int cpu;
+	u64 start;
+
+	ctx->native_checks++;
+	ctx->max_posts = max(ctx->max_posts, posts);
+	row_event(ctx->groups, 0, ROW_NATIVE_CHECK, posts);
+	for_each_cpu(cpu, batch) {
+		struct boot_send *tx = &ctx->tx[cpu];
+
+		/* Observe the final result; join the worker before dropping the writer. */
+		if (!smp_load_acquire(&tx->completed) || tx->wrong_owner)
+			continue;
+		boot_collect_send(ctx, cpu, pending, senders, last_send);
+		cpumask_clear_cpu(cpu, batch);
+		if (tx->queued)
+			cpumask_set_cpu(cpu, retire);
+	}
+	if (!ctx->native_look || !cpumask_empty(failed))
+		return;
+	if (ctx->local_pending) {
+		unsigned int i;
+
+		for (i = 0; i < ctx->nr_group; i++)
+			if (atomic_read_acquire(&per_cpu(cpuhp_state, ctx->group[i]).ap_sync_state)
+			    != SYNC_STATE_ALIVE)
+				return;
+		row_finish_ready(ctx, failed, launch);
+	}
+	if (!cpumask_empty(failed) || cpumask_empty(pending))
+		return;
+	start = smp_boot_stamp();
+	boot_local_start(ctx, pending, true);
+	if (!ctx->nr_group)
+		return;
+	smp_boot_row_span(false, *launch, start);
+	ctx->local_start = start;
+	ctx->local_pending = true;
+	ctx->native_services++;
+	row_event(ctx->groups, 0, ROW_NATIVE_SERVICE, 0);
+	/* Keep issuing sends. The native interval owns any overlapping launch time. */
+}
+
 /* Return with no ticket in flight and no provisional KICK visible to CPUHP. */
 static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *launches,
 				     struct cpumask *pending, struct cpumask *retry,
@@ -3087,18 +3425,23 @@ static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *lau
 	static struct cpumask owners __initdata, batch __initdata;
 	static struct cpumask selected __initdata;
 	static struct cpumask failed __initdata;
+	static struct cpumask retire __initdata;
 	const struct cpumask *remaining = launches;
 	unsigned int bp = get_boot_cpu_id(), cpu, n, owner;
-	unsigned int index = 0;
+	unsigned int index = 0, posts = 0;
 	struct boot_rb_shape *rings = NULL;
 	struct boot_send *tx;
-	u64 native;
+	u64 native, launch;
 	bool rows;
 
 	cpu_maps_update_begin();
 	cpus_write_lock();
 	rows = ctx->combined && combined_can_group();
 	cpumask_clear(&failed);
+	cpumask_clear(&retire);
+	ctx->source = ctx->selected = NULL;
+	/* Publish the first SMT activation and arch_smt_update() in separate epochs. */
+	ctx->native_look = ctx->flow && rows && (!cpuhp_smt_aware() || sched_smt_active());
 	native = rows ? smp_boot_stamp() : 0;
 	if (cpuhp_boot_pipeline)
 		boot_local_start(ctx, pending, rows);
@@ -3130,10 +3473,15 @@ static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *lau
 			cpumask_set_cpu(cpu, &selected);
 			cpumask_clear_cpu(cpu, launches);
 		}
+		if (ctx->flow && rows) {
+			ctx->source = launches;
+			ctx->selected = &selected;
+		}
 		launches = &selected;
 		n = cpumask_weight(launches);
 	}
-	if (ctx->stages && !cpumask_empty(launches)) {
+	if (ctx->stages && (!cpumask_empty(launches) ||
+			    (ctx->source && ctx->waiting && !cpumask_empty(ctx->waiting)))) {
 		ctx->max_stages = max(ctx->max_stages, min(n, cpumask_weight(launches)));
 		rings = boot_stage_start(ctx, launches, &owners, n);
 	}
@@ -3148,18 +3496,31 @@ static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *lau
 		else
 			boot_pipeline_finish_locked(ctx, ctx->group[0]);
 	}
+	launch = rows ? smp_boot_stamp() : 0;
 	cpumask_clear(&batch);
-	while (n-- && !cpumask_empty(launches)) {
+launch_more:
+	while (!cpumask_empty(launches) && (ctx->flow || n)) {
 		struct cpuhp_cpu_state *st;
-		struct boot_stage *s = ctx->stages ? &ctx->stages[index++] : NULL;
+		struct boot_stage *s = NULL;
 		int ret;
 
 		cpu = cpumask_first(launches);
+		if (!ctx->flow)
+			n--;
+		if (ctx->stages)
+			s = &ctx->stages[ctx->flow ? cpu : index++];
 		cpumask_clear_cpu(cpu, launches);
 		st = per_cpu_ptr(&cpuhp_state, cpu);
 		tx = &ctx->tx[cpu];
 		if (s && s->queued)
 			flush_work(&s->work);
+		if (s && s->helper_group && s->useful) {
+			ctx->jobs++;
+			if (s->useful_seq)
+				ctx->early_jobs += s->useful_seq < ctx->group_end[s->helper_group];
+			else
+				ctx->early_jobs += s->before_terminal;
+		}
 		if (cpu_hotplug_disabled || !cpu_present(cpu) || !cpu_bootable(cpu) ||
 		    !boot_parent_ready(cpu) ||
 		    st->state != CPUHP_OFFLINE || st->fail != CPUHP_INVALID) {
@@ -3209,6 +3570,8 @@ static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *lau
 		x86_boot_discovery_arm(cpu);
 		tx->cpu = cpu;
 		tx->combined = ctx->combined;
+		tx->probe = ctx->flow && rows;
+		tx->completed = false;
 		if (ctx->combined && st->boot_parent_plus_one)
 			ctx->sibling_checks++;
 		tx->owner = s ? s->owner : (boot_ready_policy == BOOT_READY_LOCAL ? bp : owner);
@@ -3222,25 +3585,31 @@ static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *lau
 				panic("CPUHP ready: duplicate send for CPU%u", cpu);
 			tx->queued = true;
 		}
+		if (tx->probe && (++posts == BOOT_READY_BURST || cpumask_empty(launches))) {
+			row_native_probe(ctx, &batch, pending, senders, &failed, &retire,
+					 posts, last_send, &launch);
+			posts = 0;
+		}
+	}
+	if (ctx->local_pending) {
+		/* No sends remain to issue. Drain before reusing group or stage storage. */
+		row_finish_ready(ctx, &failed, &launch);
+		if (!cpumask_empty(launches))
+			goto launch_more;
 	}
 	for_each_cpu(cpu, &batch) {
 		tx = &ctx->tx[cpu];
 		if (tx->queued)
 			flush_work(&tx->work);
-		if (tx->wrong_owner) {
-			/* The worker did not touch the APIC. This is not a second IPI. */
-			pr_warn_once("CPUHP ready: sender affinity unavailable; using BP\n");
-			tx->owner = bp;
-			boot_native_send(&tx->work);
-		}
-		if (tx->result || tx->wrong_owner)
-			panic("CPUHP ready: CPU%u send unconfirmed (%d); no retry",
-			      cpu, tx->result);
-		*last_send = max(*last_send, tx->end);
-		cpumask_set_cpu(tx->owner, senders);
-		per_cpu(cpuhp_state, cpu).state = CPUHP_BP_KICK_AP;
-		cpumask_set_cpu(cpu, pending);
+		boot_collect_send(ctx, cpu, pending, senders, last_send);
 	}
+	for_each_cpu(cpu, &retire)
+		flush_work(&ctx->tx[cpu].work);
+	if (rows)
+		smp_boot_row_span(false, launch, smp_boot_stamp());
+	ctx->source = ctx->selected = NULL;
+	ctx->stage_rings = NULL;
+	ctx->nr_rings = 0;
 	kfree(rings);
 	cpus_write_unlock();
 	arch_smt_update();
@@ -3518,6 +3887,10 @@ static bool __init cpuhp_ready_boot(unsigned int max_cpus)
 		x86_boot_discovery_begin();
 		if (ctx.combined && pub_requested && x86_boot_id_active && x86_boot_can_pubflow())
 			ctx.pub = kvcalloc(nr_cpu_ids, sizeof(*ctx.pub), GFP_KERNEL);
+		if (ctx.pub && row_requested && IS_ENABLED(CONFIG_SOFTLOCKUP_DETECTOR)) {
+			ctx.group_end = kcalloc(nr_cpu_ids + 1, sizeof(*ctx.group_end), GFP_KERNEL);
+			ctx.flow = !!ctx.group_end;
+		}
 		if (pipeline_requested && x86_boot_can_pipeline())
 			WRITE_ONCE(cpuhp_boot_pipeline, true);
 		else if (pipeline_requested)
@@ -3582,6 +3955,15 @@ static bool __init cpuhp_ready_boot(unsigned int max_cpus)
 	}
 done:
 	WRITE_ONCE(cpuhp_boot_pipeline, false);
+	if (ctx.flow) {
+		pr_info("CPUHP rowflow: targets=%u skipped=%u local=%u guarded=%u quantum=%u checks=%u max_posts=%u early_online=%u helper_jobs=%u early_helpers=%u native_checks=%u native_services=%u\n",
+			ctx.wd[0] + ctx.wd[1] + ctx.wd[2], ctx.wd[0], ctx.wd[1], ctx.wd[2],
+			BOOT_READY_BURST, ctx.checks, ctx.max_posts, ctx.early_online,
+			ctx.jobs, ctx.early_jobs, ctx.native_checks, ctx.native_services);
+		kfree(ctx.group_end);
+	} else if (row_requested) {
+		pr_info("CPUHP rowflow: unavailable; retaining existing policy\n");
+	}
 	if (ctx.pub) {
 		unsigned int inputs = 0, assists = 0, mapped = 0, enabled = 0;
 		unsigned int free_inputs = 0, free_assists = 0;

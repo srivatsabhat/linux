@@ -155,6 +155,8 @@ extern int __cpu_up(unsigned int cpunum, struct task_struct *tidle);
  * Final polishing of CPUs
  */
 extern void smp_cpus_done(unsigned int max_cpus);
+u64 __init smp_boot_stamp(void);
+void __init smp_boot_tail_stamps(u64 start, u64 topology, u64 nmi, u64 announce, u64 end);
 
 /*
  * Call a function on all other processors

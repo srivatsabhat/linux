@@ -5,8 +5,8 @@
 #include <linux/init.h>
 #include <linux/list.h>
 
-u64 __init smp_boot_stamp(void);
 void __init smp_boot_group_stamps(u64 native, u64 publish, u64 rows, u64 end);
+void __init smp_boot_row_span(bool watchdog, u64 start, u64 end);
 
 struct boot_prep_assets {
 	struct list_head threads;
@@ -20,6 +20,8 @@ struct boot_prep_assets {
 	defined(CONFIG_HOTPLUG_CPU) && defined(CONFIG_HOTPLUG_CORE_SYNC_FULL)
 #define HAVE_CPUHP_BOOT_PREFETCH
 struct boot_prep_assets *cpuhp_boot_assets(unsigned int cpu);
+bool cpuhp_boot_wd_guard(unsigned int cpu);
+void __init workqueue_boot_cohort_unadmit(unsigned int cpu);
 void __init smpboot_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a);
 void __init smpboot_discard_prefetch(struct boot_prep_assets *a);
 void __init wq_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a);
@@ -34,5 +36,6 @@ void __init trace_rb_discard_prefetch(struct boot_prep_assets *a);
 #endif
 #else
 static inline struct boot_prep_assets *cpuhp_boot_assets(unsigned int cpu) { return NULL; }
+static inline bool cpuhp_boot_wd_guard(unsigned int cpu) { return false; }
 #endif
 #endif
