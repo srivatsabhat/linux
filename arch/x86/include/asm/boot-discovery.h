@@ -14,6 +14,30 @@ struct x86_boot_identity {
 #if defined(CONFIG_X86_64) && defined(CONFIG_HOTPLUG_PARALLEL) && \
 	defined(CONFIG_HOTPLUG_CPU) && defined(CONFIG_HOTPLUG_CORE_SYNC_FULL)
 #define HAVE_X86_BOOT_DISCOVERY
+#include <asm/processor.h>
+struct x86_pub_target {
+	struct cpuinfo_x86 raw;
+	struct x86_boot_identity reads;
+	struct x86_pub_target *next;
+	void *hv_input, *hv_assist;
+	unsigned long hv_pfn;
+	atomic_t turn;
+	unsigned int cpu, group, actor, edges[7];
+	u32 vp;
+	bool sample, captured, used, hv_mapped, hv_done;
+	bool made_input, made_assist;
+};
+DECLARE_PER_CPU(struct x86_pub_target *, x86_pub_target);
+bool x86_boot_can_pubflow(void);
+void x86_pub_read_caps(struct x86_pub_target *p);
+void cpuhp_pub_mark(struct x86_pub_target *p, unsigned int edge);
+void x86_pub_prepare_local(struct x86_pub_target *p);
+#ifdef CONFIG_HYPERV
+bool x86_hv_pub_supported(int (*up)(unsigned int));
+void x86_hv_pub_prepare(struct x86_pub_target *p);
+void x86_hv_pub_read_vp(struct x86_pub_target *p);
+void x86_hv_pub_commit_vp(struct x86_pub_target *p);
+#endif
 extern bool x86_boot_id_active;
 extern bool cpuhp_boot_pipeline;
 bool x86_boot_can_pipeline(void);

@@ -2532,7 +2532,7 @@ static struct syscore lapic_syscore = {
 
 static void apic_pm_activate(void)
 {
-	apic_pm_state.active = 1;
+	WRITE_ONCE(apic_pm_state.active, 1);
 }
 
 static int __init init_lapic_sysfs(void)

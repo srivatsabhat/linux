@@ -1028,7 +1028,7 @@ static void init_speculation_control(struct cpuinfo_x86 *c)
 	}
 }
 
-static void __get_cpu_cap(struct cpuinfo_x86 *c, struct x86_boot_identity *id)
+static void read_cpu_cap(struct cpuinfo_x86 *c, struct x86_boot_identity *id)
 {
 	u32 eax, ebx, ecx, edx;
 
@@ -1100,6 +1100,10 @@ static void __get_cpu_cap(struct cpuinfo_x86 *c, struct x86_boot_identity *id)
 		x86_boot_scattered(c, id);
 	else
 		init_scattered_cpuid_features(c);
+}
+
+static void finish_cpu_cap(struct cpuinfo_x86 *c)
+{
 	init_speculation_control(c);
 
 	if (IS_ENABLED(CONFIG_X86_64) || cpu_has(c, X86_FEATURE_SEP))
@@ -1112,6 +1116,28 @@ static void __get_cpu_cap(struct cpuinfo_x86 *c, struct x86_boot_identity *id)
 	 */
 	apply_forced_caps(c);
 }
+
+static void __get_cpu_cap(struct cpuinfo_x86 *c, struct x86_boot_identity *id)
+{
+	read_cpu_cap(c, id);
+	finish_cpu_cap(c);
+}
+
+#ifdef HAVE_X86_BOOT_DISCOVERY
+/* Only CPUID results, from this AP after its own CPU/FPU and APIC setup. */
+void x86_pub_read_caps(struct x86_pub_target *p)
+{
+	struct cpuinfo_x86 *raw = &p->raw;
+
+	cpuid_scan_cpu(raw);
+	cpu_detect(raw);
+	if (memcmp(raw->x86_vendor_id, "AuthenticAMD", 12))
+		return;
+	raw->x86_vendor = X86_VENDOR_AMD;
+	read_cpu_cap(raw, &p->reads);
+	p->captured = true;
+}
+#endif
 
 void get_cpu_cap(struct cpuinfo_x86 *c)
 {
@@ -1986,6 +2012,9 @@ void check_null_seg_clears_base(struct cpuinfo_x86 *c)
 static void generic_identify(struct cpuinfo_x86 *c)
 {
 	struct x86_boot_identity *id;
+#ifdef HAVE_X86_BOOT_DISCOVERY
+	struct x86_pub_target *p = NULL;
+#endif
 
 	c->extended_cpuid_level = 0;
 
@@ -1996,12 +2025,44 @@ static void generic_identify(struct cpuinfo_x86 *c)
 	if (!cpuid_feature())
 		return;
 
-	cpuid_scan_cpu(c);
+#ifdef HAVE_X86_BOOT_DISCOVERY
+	if (unlikely(READ_ONCE(cpuhp_boot_pipeline)) && c == raw_cpu_ptr(&cpu_info))
+		p = raw_cpu_read(x86_pub_target);
+	if (p && p->captured && !p->used && !p->reads.verify)
+		c->cpuid = p->raw.cpuid;
+	else
+#endif
+		cpuid_scan_cpu(c);
 	cpu_detect(c);
 	get_cpu_vendor(c);
 	intel_unlock_cpuid_leafs(c);
 	id = x86_boot_identity_for(c);
-	__get_cpu_cap(c, id);
+#ifdef HAVE_X86_BOOT_DISCOVERY
+	if (p && p->captured && id && c->x86_vendor == X86_VENDOR_AMD &&
+	    c->cpuid_level == p->raw.cpuid_level && !p->used) {
+		if (id->verify) {
+			/* The verification image reads again at the original call site. */
+			read_cpu_cap(c, id);
+			id->mismatch |= p->reads.mismatch ||
+				memcmp(c->x86_capability, p->raw.x86_capability,
+					       sizeof(c->x86_capability)) != 0 ||
+				c->extended_cpuid_level != p->raw.extended_cpuid_level ||
+				memcmp(&c->cpuid, &p->raw.cpuid, sizeof(c->cpuid)) != 0 ||
+				(c->extended_cpuid_level >= 0x80000007 &&
+				 c->x86_power != p->raw.x86_power);
+		} else {
+			memcpy(c->x86_capability, p->raw.x86_capability, sizeof(c->x86_capability));
+			c->extended_cpuid_level = p->raw.extended_cpuid_level;
+			if (c->extended_cpuid_level >= 0x80000007)
+				c->x86_power = p->raw.x86_power;
+			id->queries = p->reads.queries;
+			id->equivalent = p->reads.equivalent;
+		}
+		p->used = true;
+		finish_cpu_cap(c);
+	} else
+#endif
+		__get_cpu_cap(c, id);
 
 	get_cpu_address_sizes(c);
 

@@ -5,6 +5,9 @@
 #include <linux/init.h>
 #include <linux/list.h>
 
+u64 __init smp_boot_stamp(void);
+void __init smp_boot_group_stamps(u64 native, u64 publish, u64 rows, u64 end);
+
 struct boot_prep_assets {
 	struct list_head threads;
 	struct list_head buffers;

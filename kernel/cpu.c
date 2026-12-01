@@ -32,6 +32,7 @@
 #include <linux/smpboot.h>
 #include <linux/relay.h>
 #include <linux/slab.h>
+#include <linux/vmalloc.h>
 #include <linux/scs.h>
 #include <linux/percpu-rwsem.h>
 #include <linux/cpuset.h>
@@ -556,6 +557,19 @@ enum cpuhp_sync_state {
 bool cpuhp_boot_pipeline __read_mostly;
 static atomic_t boot_local_seq = ATOMIC_INIT(0);
 static atomic_t boot_callback_seq = ATOMIC_INIT(0);
+static atomic_t pub_seq = ATOMIC_INIT(0);
+
+void cpuhp_pub_mark(struct x86_pub_target *p, unsigned int edge)
+{
+	if (!p->sample)
+		return;
+	if (WARN_ON_ONCE(p->cpu != raw_smp_processor_id() || edge >= ARRAY_SIZE(p->edges) ||
+			 p->edges[edge] || (edge < 5 && current != idle_thread_get(p->cpu)) ||
+			 (edge >= 5 && current != per_cpu(cpuhp_state, p->cpu).thread)))
+		panic("CPUHP publication: wrong actor/edge on CPU%u", p->cpu);
+	p->actor = p->cpu;
+	p->edges[edge] = atomic_inc_return(&pub_seq);
+}
 
 enum combined_edge {
 	COMBINED_ENTER = 1, COMBINED_EXIT, COMBINED_KICK, COMBINED_DONE,
@@ -619,18 +633,23 @@ static noinstr void boot_local_wait(struct cpuhp_cpu_state *st)
 void noinstr cpuhp_boot_local_join(void)
 {
 	struct cpuhp_cpu_state *st = raw_cpu_ptr(&cpuhp_state);
+	struct x86_pub_target *p;
 	unsigned long flags = 0;
 	bool prefix;
 
 	if (raw_atomic_read(&st->ap_sync_state) != SYNC_STATE_BOOT_LOCAL)
 		return;
+	p = raw_cpu_read(x86_pub_target);
 	if (st->local.sample)
 		st->local.exit = raw_atomic_inc_return(&boot_local_seq);
 	prefix = READ_ONCE(st->prefix_limit) > CPUHP_BRINGUP_CPU;
-	if (prefix) {
+	if (prefix || p) {
 		instrumentation_begin();
 		rcutree_report_cpu_starting(raw_smp_processor_id());
-		combined_prefix(st);
+		if (prefix)
+			combined_prefix(st);
+		if (p)
+			x86_pub_prepare_local(p);
 		flags = current->flags;
 		current->flags |= PF_IDLE;
 		instrumentation_end();
@@ -640,10 +659,15 @@ void noinstr cpuhp_boot_local_join(void)
 	/* If registered with RCU, wait in EQS until ordered publication. */
 	while (raw_atomic_read_acquire(&st->ap_sync_state) != SYNC_STATE_SHOULD_ONLINE)
 		cpu_relax();
-	if (prefix) {
+	if (p)
+		while (!raw_atomic_read_acquire(&p->turn))
+			cpu_relax();
+	if (prefix || p) {
 		ct_idle_exit();
 		instrumentation_begin();
 		current_restore_flags(flags, PF_IDLE);
+		if (p)
+			cpuhp_pub_mark(p, 3);
 		instrumentation_end();
 	}
 }
@@ -1236,6 +1260,15 @@ static int cpuhp_bringup_ap(unsigned int cpu)
 	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
 	int ret;
 
+#ifdef HAVE_X86_BOOT_DISCOVERY
+	/*
+	 * The group owner issues the ALIVE grant after this CPUHP state walk
+	 * returns. An already-running predecessor may pass the turn at any
+	 * time; do not let the AP write st->state while the BP still uses it.
+	 */
+	if (unlikely(READ_ONCE(per_cpu(x86_pub_target, cpu))))
+		return 0;
+#endif
 	/*
 	 * Some architectures have to walk the irq descriptors to
 	 * setup the vector space for the cpu which comes online.
@@ -2062,6 +2095,16 @@ void cpuhp_online_idle(enum cpuhp_state state)
 
 	st->state = CPUHP_AP_ONLINE_IDLE;
 	finish_mark(st, FT_IDLE_NOTIFY);
+#ifdef HAVE_X86_BOOT_DISCOVERY
+	if (unlikely(raw_cpu_read(x86_pub_target))) {
+		struct x86_pub_target *p = raw_cpu_read(x86_pub_target);
+
+		/* Vector, clockevent, idle and stopper are valid before the next AP. */
+		cpuhp_pub_mark(p, 4);
+		if (p->next)
+			raw_atomic_set_release(&p->next->turn, 1);
+	}
+#endif
 	complete_ap_thread(st, true);
 }
 
@@ -2322,6 +2365,25 @@ static int __init cpuhp_combined_setup(char *arg)
 }
 early_param("cpuhp.combined", cpuhp_combined_setup);
 
+static bool pub_requested __initdata;
+
+static int __init parse_pubflow(char *arg)
+{
+	return arg ? kstrtobool(arg, &pub_requested) : -EINVAL;
+}
+early_param("cpuhp.pubflow", parse_pubflow);
+
+#ifdef CONFIG_PROVE_LOCKING
+/* Exercise boot rollback after a complete group has passed ONLINE_IDLE. */
+static bool pub_test_fail __initdata;
+
+static int __init parse_pub_test_fail(char *arg)
+{
+	return arg ? kstrtobool(arg, &pub_test_fail) : -EINVAL;
+}
+early_param("cpuhp.pubflow_test_fail", parse_pub_test_fail);
+#endif
+
 static int __init cpuhp_pipeline_setup(char *arg)
 {
 	return arg ? kstrtobool(arg, &pipeline_requested) : -EINVAL;
@@ -2347,6 +2409,7 @@ struct boot_rb_shape {
 struct boot_stage {
 	struct work_struct work;
 	struct boot_prep_assets assets;
+	struct x86_pub_target *pub;
 	const struct boot_rb_shape *rings;
 	unsigned int nr_rings, cpu, owner;
 	bool queued;
@@ -2370,6 +2433,9 @@ struct boot_ready {
 	unsigned int nr_group, groups, local_targets, max_width;
 	struct cpumask *waiting;
 	struct combined_prefix_sample *prefix_samples;
+	struct x86_pub_target *pub;
+	unsigned int pub_groups, pub_targets, pub_caps, pub_vps;
+	bool pub_group, pub_hv;
 	unsigned int row_targets, sibling_checks, max_stages;
 	bool combined, prefer_sibling;
 	unsigned int early, direct_errors;
@@ -2510,6 +2576,10 @@ static void __init boot_stage_work(struct work_struct *work)
 	smpboot_prefetch_cpu(cpu, a);
 	wq_prefetch_cpu(cpu, a);
 	smpcfd_prefetch_cpu(cpu, a);
+#ifdef CONFIG_HYPERV
+	if (s->pub)
+		x86_hv_pub_prepare(s->pub);
+#endif
 #ifdef CONFIG_RING_BUFFER
 	for (unsigned int i = 0; i < s->nr_rings; i++)
 		trace_rb_prefetch_cpu(cpu, s->rings[i].node, s->rings[i].pages, a);
@@ -2558,7 +2628,10 @@ boot_stage_start(struct boot_ready *ctx, const struct cpumask *launches,
 		ctx->cursor = owner;
 		cpumask_clear_cpu(owner, &avail);
 		*s = (struct boot_stage){ .cpu = cpu, .owner = owner,
-					  .rings = rings, .nr_rings = nr_rings };
+					  .rings = rings, .nr_rings = nr_rings,
+					  .pub = ctx->pub_hv ? &ctx->pub[cpu] : NULL };
+		if (s->pub)
+			s->pub->cpu = cpu;
 		INIT_LIST_HEAD(&s->assets.threads);
 		INIT_LIST_HEAD(&s->assets.workers);
 		INIT_LIST_HEAD(&s->assets.buffers);
@@ -2612,9 +2685,19 @@ static enum cpuhp_state __init combined_prefix_limit(void)
 static void __init boot_local_start(struct boot_ready *ctx, struct cpumask *pending, bool rows)
 {
 	enum cpuhp_state limit = rows ? combined_prefix_limit() : CPUHP_INVALID;
-	unsigned int cpu;
+	struct cpuhp_step *hv = cpuhp_get_step(CPUHP_AP_HYPERV_ONLINE);
+	unsigned int cpu, i;
 
 	ctx->nr_group = 0;
+	ctx->pub_group = ctx->pub && rows;
+	ctx->pub_hv = false;
+	if (ctx->pub && !cpuhp_step_empty(true, hv)) {
+#ifdef CONFIG_HYPERV
+		ctx->pub_hv = !hv->multi_instance && x86_hv_pub_supported(hv->startup.single);
+#endif
+		if (!ctx->pub_hv)
+			ctx->pub_group = false;
+	}
 	for_each_cpu(cpu, pending) {
 		struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
 
@@ -2631,7 +2714,9 @@ static void __init boot_local_start(struct boot_ready *ctx, struct cpumask *pend
 		st->prefix_sample = rows && ctx->prefix_samples ? &ctx->prefix_samples[cpu] : NULL;
 		st->boot_group = ctx->groups + 1;
 		st->local.sample = trace_cpuhp_pipeline_local_enabled();
-		atomic_set_release(&st->ap_sync_state, SYNC_STATE_BOOT_LOCAL);
+		if (ctx->pub_group && (cpumask_test_cpu(cpu, &cpus_booted_once_mask) ||
+		    (ctx->pub_hv && (!ctx->pub[cpu].hv_input || !ctx->pub[cpu].hv_assist))))
+			ctx->pub_group = false;
 		ctx->group[ctx->nr_group++] = cpu;
 		cpumask_clear_cpu(cpu, pending);
 		if (ctx->nr_group == ctx->capacity ||
@@ -2643,6 +2728,20 @@ static void __init boot_local_start(struct boot_ready *ctx, struct cpumask *pend
 		ctx->groups++;
 		ctx->local_targets += ctx->nr_group;
 		ctx->max_width = max(ctx->max_width, ctx->nr_group);
+	}
+	for (i = 0; i < ctx->nr_group; i++) {
+		cpu = ctx->group[i];
+		if (ctx->pub_group) {
+			struct x86_pub_target *p = &ctx->pub[cpu];
+
+			p->cpu = cpu;
+			p->group = ctx->groups;
+			p->sample = trace_cpuhp_pubflow_enabled();
+			p->next = i + 1 < ctx->nr_group ? &ctx->pub[ctx->group[i + 1]] : NULL;
+			raw_atomic_set(&p->turn, 0);
+			WRITE_ONCE(per_cpu(x86_pub_target, cpu), p);
+		}
+		atomic_set_release(&per_cpu(cpuhp_state, cpu).ap_sync_state, SYNC_STATE_BOOT_LOCAL);
 	}
 }
 
@@ -2813,17 +2912,128 @@ static void __init combined_online(struct cpumask *members, struct cpumask *fail
 	}
 }
 
-static void __init combined_finish(struct boot_ready *ctx, struct cpumask *failed)
+static void __init combined_report_prefix(struct cpuhp_cpu_state *st, unsigned int cpu)
+{
+	struct combined_prefix_sample *s = st->prefix_sample;
+	unsigned int j;
+
+	if (!s)
+		return;
+	for (j = 0; j < ARRAY_SIZE(s->step); j++)
+		if (s->step[j].enter || s->step[j].commit)
+			trace_cpuhp_combined_prefix(cpu, s->actor, st->boot_group,
+						    CPUHP_AP_IDLE_DEAD + j,
+						    s->step[j].enter, s->step[j].exit,
+						    s->step[j].commit);
+	st->prefix_sample = NULL;
+}
+
+/*
+ * The BP owns all three locks. The turn orders AP publication, not
+ * private setup. Grant the next AP without waiting for its predecessor
+ * to notify the BP; each AP passes the turn itself at ONLINE_IDLE.
+ */
+static void __init pubflow_publish(struct boot_ready *ctx, struct cpumask *members,
+				   struct cpumask *published, struct cpumask *failed)
+{
+	unsigned int i, cpu;
+
+	lockdep_assert_held(&cpu_add_remove_lock);
+	lockdep_assert_cpus_held();
+	irq_lock_sparse();
+	for (i = 0; i < ctx->nr_group; i++) {
+		struct cpuhp_cpu_state *st;
+		struct x86_pub_target *p;
+
+		cpu = ctx->group[i];
+		st = per_cpu_ptr(&cpuhp_state, cpu);
+		p = &ctx->pub[cpu];
+		WRITE_ONCE(st->row_timing, trace_cpuhp_combined_enabled());
+		if (cpu_up_cpuslocked(cpu, 0, CPUHP_AP_ONLINE_IDLE) ||
+		    st->state != CPUHP_BRINGUP_CPU || st->target != CPUHP_AP_ONLINE_IDLE)
+			panic("CPUHP publication: CPU%u lost its admitted CPUHP state", cpu);
+		if (p->sample)
+			p->edges[2] = atomic_inc_return(&pub_seq);
+		if (!i)
+			raw_atomic_set_release(&p->turn, 1);
+		/* Normal ALIVE CAS and exactly one architecture kick cleanup. */
+		if (cpuhp_bp_sync_alive(cpu))
+			panic("CPUHP publication: CPU%u lost its ALIVE grant", cpu);
+	}
+	for (i = 0; i < ctx->nr_group; i++) {
+		struct cpuhp_cpu_state *st;
+
+		cpu = ctx->group[i];
+		st = per_cpu_ptr(&cpuhp_state, cpu);
+		if (bringup_wait_for_ap_online(cpu)) {
+			cpumask_set_cpu(cpu, failed);
+			continue;
+		}
+		if (WARN_ON_ONCE(st->state != CPUHP_AP_ONLINE_IDLE))
+			panic("CPUHP publication: CPU%u missed ONLINE_IDLE", cpu);
+		cpumask_set_cpu(cpu, published);
+		cpumask_set_cpu(cpu, members);
+		combined_report_prefix(st, cpu);
+		if (ctx->pub_hv) {
+			if (!ctx->pub[cpu].hv_mapped)
+				panic("CPUHP publication: CPU%u missing VP mapping", cpu);
+			/*
+			 * Only the admitted local assist-page callback can run
+			 * here. It neither takes sparse IRQ exclusion nor writes
+			 * a shared VP mapping. Join it outside that exclusion.
+			 */
+			cpuhp_set_state(cpu, st, CPUHP_AP_HYPERV_ONLINE);
+			cpuhp_post_ap(st);
+		}
+	}
+	irq_unlock_sparse();
+	if (ctx->pub_hv) {
+		for_each_cpu(cpu, published) {
+			struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+
+			wait_for_ap_thread(st, true);
+			if (st->result) {
+				cpuhp_reset_state(cpu, st, CPUHP_AP_ONLINE_IDLE);
+				__cpuhp_kick_ap(st);
+				cpumask_clear_cpu(cpu, members);
+				cpumask_set_cpu(cpu, failed);
+			}
+		}
+	}
+	ctx->pub_groups++;
+	ctx->pub_targets += ctx->nr_group;
+	ctx->row_targets += cpumask_weight(members);
+	for (i = 0; i < ctx->nr_group; i++) {
+		struct x86_pub_target *p = &ctx->pub[ctx->group[i]];
+		unsigned int flags = p->captured | (p->used << 1) |
+				     (p->hv_mapped << 2) | (p->hv_done << 3);
+
+		ctx->pub_caps += p->used;
+		ctx->pub_vps += p->hv_done;
+		if (p->sample)
+			trace_cpuhp_pubflow(p->cpu, p->group, p->actor,
+					    p->next ? (int)p->next->cpu : -1, flags, p->edges);
+		WRITE_ONCE(per_cpu(x86_pub_target, p->cpu), NULL);
+	}
+}
+
+static void __init combined_finish(struct boot_ready *ctx, struct cpumask *failed,
+				   u64 native, u64 publish)
 {
 	static struct cpumask members __initdata, published __initdata;
 	enum cpuhp_state boundary = CPUHP_AP_ONLINE_IDLE;
 	unsigned int cpu, i;
+	u64 rows;
 
 	lockdep_assert_cpus_held();
 	if (!cpuhp_step_empty(true, cpuhp_get_step(CPUHP_AP_HYPERV_ONLINE)))
 		boundary = CPUHP_AP_HYPERV_ONLINE;
 	cpumask_clear(&members);
 	cpumask_clear(&published);
+	if (ctx->pub_group) {
+		pubflow_publish(ctx, &members, &published, failed);
+		goto group_online;
+	}
 	for (i = 0; i < ctx->nr_group; i++) {
 		struct cpuhp_cpu_state *st;
 		int ret;
@@ -2832,18 +3042,7 @@ static void __init combined_finish(struct boot_ready *ctx, struct cpumask *faile
 		st = per_cpu_ptr(&cpuhp_state, cpu);
 		WRITE_ONCE(st->row_timing, trace_cpuhp_combined_enabled());
 		ret = cpu_up_cpuslocked(cpu, 0, boundary);
-		if (st->prefix_sample) {
-			struct combined_prefix_sample *s = st->prefix_sample;
-			unsigned int j;
-
-			for (j = 0; j < ARRAY_SIZE(s->step); j++)
-				if (s->step[j].enter || s->step[j].commit)
-					trace_cpuhp_combined_prefix(cpu, s->actor, st->boot_group,
-								   CPUHP_AP_IDLE_DEAD + j,
-								   s->step[j].enter, s->step[j].exit,
-								   s->step[j].commit);
-			st->prefix_sample = NULL;
-		}
+		combined_report_prefix(st, cpu);
 		if (ret) {
 			if (atomic_read(&st->ap_sync_state) == SYNC_STATE_ALIVE)
 				panic("CPUHP combined: CPU%u lost its native grant (%d)", cpu, ret);
@@ -2856,16 +3055,28 @@ static void __init combined_finish(struct boot_ready *ctx, struct cpumask *faile
 		cpumask_set_cpu(cpu, &published);
 		ctx->row_targets++;
 	}
+group_online:
+	rows = smp_boot_stamp();
 	relay_boot_cohort_published(&published);
 	page_alloc_boot_cohort_done();
+#ifdef CONFIG_PROVE_LOCKING
+	if (pub_test_fail && ctx->pub_group && cpumask_weight(&members) > 1) {
+		cpu = cpumask_last(&members);
+		per_cpu(cpuhp_state, cpu).fail = CPUHP_AP_RANDOM_ONLINE;
+		pub_test_fail = false;
+		pr_info("CPUHP publication test: injecting one ONLINE failure on CPU%u\n", cpu);
+	}
+#endif
 	combined_online(&members, failed, boundary);
 	for (i = 0; i < ctx->nr_group; i++) {
 		struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, ctx->group[i]);
 
+		st->prefix_sample = NULL;
 		WRITE_ONCE(st->row_timing, false);
 		WRITE_ONCE(st->activation, false);
 		WRITE_ONCE(st->cohort, false);
 	}
+	smp_boot_group_stamps(native, publish, rows, smp_boot_stamp());
 }
 
 /* Return with no ticket in flight and no provisional KICK visible to CPUHP. */
@@ -2881,12 +3092,14 @@ static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *lau
 	unsigned int index = 0;
 	struct boot_rb_shape *rings = NULL;
 	struct boot_send *tx;
+	u64 native;
 	bool rows;
 
 	cpu_maps_update_begin();
 	cpus_write_lock();
 	rows = ctx->combined && combined_can_group();
 	cpumask_clear(&failed);
+	native = rows ? smp_boot_stamp() : 0;
 	if (cpuhp_boot_pipeline)
 		boot_local_start(ctx, pending, rows);
 	cpumask_and(&owners, cpu_online_mask, cpu_active_mask);
@@ -2931,7 +3144,7 @@ static void __init boot_ready_launch(struct boot_ready *ctx, struct cpumask *lau
 		    (ctx->waiting && !cpumask_empty(ctx->waiting)))
 			ctx->early += rows ? ctx->nr_group : 1;
 		if (rows)
-			combined_finish(ctx, &failed);
+			combined_finish(ctx, &failed, native, smp_boot_stamp());
 		else
 			boot_pipeline_finish_locked(ctx, ctx->group[0]);
 	}
@@ -3303,6 +3516,8 @@ static bool __init cpuhp_ready_boot(unsigned int max_cpus)
 			}
 		}
 		x86_boot_discovery_begin();
+		if (ctx.combined && pub_requested && x86_boot_id_active && x86_boot_can_pubflow())
+			ctx.pub = kvcalloc(nr_cpu_ids, sizeof(*ctx.pub), GFP_KERNEL);
 		if (pipeline_requested && x86_boot_can_pipeline())
 			WRITE_ONCE(cpuhp_boot_pipeline, true);
 		else if (pipeline_requested)
@@ -3367,6 +3582,31 @@ static bool __init cpuhp_ready_boot(unsigned int max_cpus)
 	}
 done:
 	WRITE_ONCE(cpuhp_boot_pipeline, false);
+	if (ctx.pub) {
+		unsigned int inputs = 0, assists = 0, mapped = 0, enabled = 0;
+		unsigned int free_inputs = 0, free_assists = 0;
+
+		pr_info("CPUHP publication: groups=%u targets=%u caps=%u vps=%u\n",
+			ctx.pub_groups, ctx.pub_targets, ctx.pub_caps, ctx.pub_vps);
+		for_each_possible_cpu(cpu) {
+			struct x86_pub_target *p = &ctx.pub[cpu];
+
+			/* Pointers consumed by Hyper-V were cleared at ownership transfer. */
+			inputs += p->made_input;
+			assists += p->made_assist;
+			mapped += p->hv_mapped;
+			enabled += p->hv_done;
+			free_inputs += !!p->hv_input;
+			free_assists += !!p->hv_assist;
+			kfree(p->hv_input);
+			vfree(p->hv_assist);
+		}
+		kvfree(ctx.pub);
+		pr_info("CPUHP publication assets: inputs=%u assists=%u mapped=%u enabled=%u free_inputs=%u free_assists=%u\n",
+			inputs, assists, mapped, enabled, free_inputs, free_assists);
+	} else if (pub_requested) {
+		pr_info("CPUHP publication: unavailable; retaining existing policy\n");
+	}
 	if (ctx.combined) {
 		pr_info("CPUHP combined: grouped=%u checked_siblings=%u max_stages=%u per_core=%u\n",
 			ctx.row_targets, ctx.sibling_checks, ctx.max_stages, !!ctx.waiting);

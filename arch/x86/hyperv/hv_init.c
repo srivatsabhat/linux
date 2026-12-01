@@ -14,6 +14,7 @@
 #include <linux/bitfield.h>
 #include <linux/io.h>
 #include <asm/apic.h>
+#include <asm/boot-discovery.h>
 #include <asm/desc.h>
 #include <asm/e820/api.h>
 #include <asm/sev.h>
@@ -121,6 +122,29 @@ static int hv_cpu_init(unsigned int cpu)
 	struct hv_vp_assist_page **hvp;
 	int ret;
 
+#ifdef HAVE_X86_BOOT_DISCOVERY
+	struct x86_pub_target *p = raw_cpu_read(x86_pub_target);
+
+	if (unlikely(p && p->hv_mapped)) {
+		unsigned long flags;
+
+		cpuhp_pub_mark(p, 5);
+		/* The only admitted path uses a fresh overlay, with no paravisor. */
+		if (WARN_ON_ONCE(p->hv_done || !p->hv_assist || hv_vp_assist_page[cpu]))
+			return -EINVAL;
+		local_irq_save(flags);
+		WRITE_ONCE(hv_vp_assist_page[cpu], p->hv_assist);
+		msr.pfn = p->hv_pfn;
+		msr.enable = 1;
+		wrmsrq(HV_X64_MSR_VP_ASSIST_PAGE, msr.as_uint64);
+		p->hv_assist = NULL;
+		local_irq_restore(flags);
+		apic_update_vector(cpu, HYPERV_STIMER0_VECTOR, true);
+		p->hv_done = true;
+		cpuhp_pub_mark(p, 6);
+		return hyperv_init_ghcb();
+	}
+#endif
 	ret = hv_common_cpu_init(cpu);
 	if (ret)
 		return ret;
@@ -175,6 +199,51 @@ static int hv_cpu_init(unsigned int cpu)
 
 	return hyperv_init_ghcb();
 }
+
+#ifdef HAVE_X86_BOOT_DISCOVERY
+bool __init x86_hv_pub_supported(int (*up)(unsigned int))
+{
+	return up == hv_cpu_init && !hv_parent_partition() &&
+		!IS_ENABLED(CONFIG_HYPERV_VTL_MODE) && !ms_hyperv.paravisor_present &&
+		hv_get_isolation_type() == HV_ISOLATION_TYPE_NONE && !apic->update_vector &&
+		hyperv_pcpu_input_arg && hv_vp_index && hv_vp_assist_page;
+}
+
+void __init x86_hv_pub_prepare(struct x86_pub_target *p)
+{
+	unsigned int cpu = p->cpu;
+
+	if (*per_cpu_ptr(hyperv_pcpu_input_arg, cpu) || hv_vp_assist_page[cpu] ||
+	    hv_cpu_number_to_vp_number(cpu) != VP_INVAL)
+		return;
+	if (!p->hv_input) {
+		p->hv_input = kmalloc_node(HV_HYP_PAGE_SIZE, GFP_KERNEL, cpu_to_node(cpu));
+		p->made_input = !!p->hv_input;
+	}
+	if (!p->hv_assist) {
+		p->hv_assist = vzalloc_node(PAGE_SIZE, cpu_to_node(cpu));
+		p->made_assist = !!p->hv_assist;
+		if (p->hv_assist)
+			p->hv_pfn = vmalloc_to_pfn(p->hv_assist);
+	}
+}
+
+void x86_hv_pub_read_vp(struct x86_pub_target *p)
+{
+	p->vp = hv_get_msr(HV_MSR_VP_INDEX);
+}
+
+void x86_hv_pub_commit_vp(struct x86_pub_target *p)
+{
+	if (WARN_ON_ONCE(p->cpu != raw_smp_processor_id() || p->vp == VP_INVAL ||
+			 *this_cpu_ptr(hyperv_pcpu_input_arg)))
+		panic("CPUHP publication: invalid per-VP commit on CPU%u", p->cpu);
+	*this_cpu_ptr(hyperv_pcpu_input_arg) = p->hv_input;
+	p->hv_input = NULL;
+	hv_publish_vp_index(p->cpu, p->vp);
+	p->hv_mapped = true;
+}
+#endif
 
 static void (*hv_reenlightenment_cb)(void);
 

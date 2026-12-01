@@ -1158,7 +1158,7 @@ static int __init parse_boot_wall(char *arg)
 }
 early_param("cpuhp.smp_clock", parse_boot_wall);
 
-static u64 __init boot_wall_now(void)
+u64 __init smp_boot_stamp(void)
 {
 #if defined(CONFIG_X86_64) && defined(CONFIG_HYPERV)
 	if (boot_wall == BOOT_WALL_HV &&
@@ -1168,19 +1168,42 @@ static u64 __init boot_wall_now(void)
 	return boot_wall == BOOT_WALL_TEST ? ktime_get_ns() : 0;
 }
 
+static struct {
+	u64 native, publish, rows;
+	unsigned int groups;
+	bool bad;
+} boot_pass __initdata;
+
+void __init smp_boot_group_stamps(u64 native, u64 publish, u64 rows, u64 end)
+{
+	if (!boot_wall)
+		return;
+	if (!native || native > publish || publish > rows || rows > end) {
+		boot_pass.bad = true;
+		return;
+	}
+	boot_pass.native += publish - native;
+	boot_pass.publish += rows - publish;
+	boot_pass.rows += end - rows;
+	boot_pass.groups++;
+}
+
 /* Called by boot processor to activate the rest. */
 void __init smp_init(void)
 {
-	u64 start = boot_wall ? boot_wall_now() : 0;
+	u64 start = smp_boot_stamp(), idle, prepared, brought;
 	int num_nodes, num_cpus;
 
 	trace_cpuhp_smp_init(true);
 	idle_threads_init();
+	idle = smp_boot_stamp();
 	cpuhp_threads_init();
+	prepared = smp_boot_stamp();
 
 	pr_info("Bringing up secondary CPUs ...\n");
 
 	bringup_nonboot_cpus(setup_max_cpus);
+	brought = smp_boot_stamp();
 
 	num_nodes = num_online_nodes();
 	num_cpus  = num_online_cpus();
@@ -1191,7 +1214,7 @@ void __init smp_init(void)
 	smp_cpus_done(setup_max_cpus);
 	trace_cpuhp_smp_init(false);
 	if (boot_wall) {
-		u64 end = boot_wall_now();
+		u64 end = smp_boot_stamp();
 
 		if (!start || end <= start)
 			pr_warn("CPUHP SMP wall: unresolved or unavailable clock\n");
@@ -1199,6 +1222,12 @@ void __init smp_init(void)
 			pr_info("CPUHP SMP wall: clock=%s start_ns=%llu end_ns=%llu elapsed_ns=%llu\n",
 				boot_wall == BOOT_WALL_HV ? "hv-ref" : "test-mono",
 				start, end, end - start);
+		if (boot_pass.groups && !boot_pass.bad && start <= idle && idle <= prepared &&
+		    prepared <= brought && brought <= end)
+			pr_info("CPUHP SMP parts: idle_ns=%llu threads_ns=%llu bringup_ns=%llu cleanup_ns=%llu groups=%u native_ns=%llu publish_ns=%llu rows_ns=%llu\n",
+				idle - start, prepared - idle, brought - prepared, end - brought,
+				boot_pass.groups, boot_pass.native, boot_pass.publish,
+				boot_pass.rows);
 	}
 }
 

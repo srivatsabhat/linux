@@ -1067,10 +1067,20 @@ Kernel parameters
 			STARTING prefixes and independent ONLINE callbacks across
 			targets, coalescing mask-wide updates. Default: disabled.
 
+	cpuhp.pubflow=	[X86-64,EARLY] With combined bring-up and per-target
+			identity discovery enabled, grant a group of ready CPUs
+			without waiting for each CPU to finish. Only the CPU
+			with the next publication turn updates shared feature,
+			topology and vector state. Admit Hyper-V callbacks only
+			on supported ordinary guests with prepared private pages.
+			Ineligible groups retain the existing protocol.
+			Format: <bool>. Default: disabled.
+
 	cpuhp.smp_clock=	[SMP,EARLY] Time the smp_init body on the boot CPU,
 			from before idle-thread creation through smp_cpus_done().
 			hv-ref: Hyper-V partition reference counter (100 ns).
 			test-mono: monotonic clock for mechanism tests only.
+			Combined groups also report disjoint controller intervals.
 			No per-CPU tracing needed. Default: disabled.
 
 	cpuhp.pipeline=	[X86-64,EARLY] With cpuhp.ready=prep, admit up to

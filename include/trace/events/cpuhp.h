@@ -37,6 +37,33 @@ TRACE_EVENT(cpuhp_smp_init,
 	TP_printk("phase: %s", __entry->start ? "start" : "done")
 );
 
+/* Deferred BP dump; sequence numbers date the handoffs, not this event. */
+TRACE_EVENT(cpuhp_pubflow,
+	TP_PROTO(unsigned int cpu, unsigned int group, unsigned int actor,
+		 int next, unsigned int flags, const unsigned int *seq),
+	TP_ARGS(cpu, group, actor, next, flags, seq),
+	TP_STRUCT__entry(
+		__field(unsigned int, cpu)
+		__field(unsigned int, group)
+		__field(unsigned int, actor)
+		__field(int, next)
+		__field(unsigned int, flags)
+		__array(unsigned int, seq, 7)
+	),
+	TP_fast_assign(
+		__entry->cpu = cpu;
+		__entry->group = group;
+		__entry->actor = actor;
+		__entry->next = next;
+		__entry->flags = flags;
+		memcpy(__entry->seq, seq, sizeof(__entry->seq));
+	),
+	TP_printk("target=%u group=%u actor=%u next=%d flags=%u local=%u,%u grant=%u ordered=%u,%u vp=%u,%u",
+		  __entry->cpu, __entry->group, __entry->actor, __entry->next, __entry->flags,
+		  __entry->seq[0], __entry->seq[1], __entry->seq[2], __entry->seq[3],
+		  __entry->seq[4], __entry->seq[5], __entry->seq[6])
+);
+
 TRACE_EVENT(cpuhp_combined,
 	TP_PROTO(unsigned int cpu, unsigned int group, int step, unsigned int edge,
 		 unsigned int seq),

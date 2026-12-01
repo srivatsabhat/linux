@@ -469,6 +469,15 @@ error:
  * Called by the CPU hotplug mechanism.
  */
 
+void hv_publish_vp_index(unsigned int cpu, u32 vp)
+{
+	/* Called by ordinary serialized hotplug or the one ordered boot AP. */
+	if (vp > READ_ONCE(hv_max_vp_index))
+		WRITE_ONCE(hv_max_vp_index, vp);
+	/* Publish the input page and the new maximum before advertising the VP. */
+	smp_store_release(&hv_vp_index[cpu], vp);
+}
+
 int hv_common_cpu_init(unsigned int cpu)
 {
 	void **inputarg, **outputarg;
@@ -528,10 +537,7 @@ int hv_common_cpu_init(unsigned int cpu)
 
 	msr_vp_index = hv_get_msr(HV_MSR_VP_INDEX);
 
-	hv_vp_index[cpu] = msr_vp_index;
-
-	if (msr_vp_index > hv_max_vp_index)
-		hv_max_vp_index = msr_vp_index;
+	hv_publish_vp_index(cpu, msr_vp_index);
 
 	if (hv_parent_partition()) {
 		synic_eventring_tail = (u8 **)this_cpu_ptr(hv_synic_eventring_tail);

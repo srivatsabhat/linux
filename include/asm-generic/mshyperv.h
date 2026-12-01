@@ -209,6 +209,7 @@ void __init hv_get_partition_id(void);
 void __init hv_common_free(void);
 void __init ms_hyperv_late_init(void);
 int hv_common_cpu_init(unsigned int cpu);
+void hv_publish_vp_index(unsigned int cpu, u32 vp);
 int hv_common_cpu_die(unsigned int cpu);
 void hv_identify_partition_type(void);
 
@@ -225,7 +226,8 @@ void hv_identify_partition_type(void);
  */
 static inline int hv_cpu_number_to_vp_number(int cpu_number)
 {
-	return hv_vp_index[cpu_number];
+	/* A published VP is ready for hypercalls; see hv_publish_vp_index(). */
+	return smp_load_acquire(&hv_vp_index[cpu_number]);
 }
 
 static inline int __cpumask_to_vpset(struct hv_vpset *vpset,
@@ -233,7 +235,7 @@ static inline int __cpumask_to_vpset(struct hv_vpset *vpset,
 				    bool (*func)(int cpu))
 {
 	int cpu, vcpu, vcpu_bank, vcpu_offset, nr_bank = 1;
-	int max_vcpu_bank = hv_max_vp_index / HV_VCPUS_PER_SPARSE_BANK;
+	int max_vcpu_bank = READ_ONCE(hv_max_vp_index) / HV_VCPUS_PER_SPARSE_BANK;
 
 	/* vpset.valid_bank_mask can represent up to HV_MAX_SPARSE_VCPU_BANKS banks */
 	if (max_vcpu_bank >= HV_MAX_SPARSE_VCPU_BANKS)
@@ -257,6 +259,9 @@ static inline int __cpumask_to_vpset(struct hv_vpset *vpset,
 		if (vcpu == VP_INVAL)
 			return -1;
 		vcpu_bank = vcpu / HV_VCPUS_PER_SPARSE_BANK;
+		/* A newly published VP may not belong to the banks cleared above. */
+		if ((unsigned int)vcpu / HV_VCPUS_PER_SPARSE_BANK > max_vcpu_bank)
+			return -1;
 		vcpu_offset = vcpu % HV_VCPUS_PER_SPARSE_BANK;
 		__set_bit(vcpu_offset, (unsigned long *)
 			  &vpset->bank_contents[vcpu_bank]);

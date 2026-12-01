@@ -174,10 +174,8 @@ static inline void smpboot_restore_warm_reset_vector(void)
 }
 
 /* Run the next set of setup steps for the upcoming CPU */
-static void ap_starting(struct cpuhp_finish_sample *sample)
+static void ap_setup_local(void)
 {
-	int cpuid = smp_processor_id();
-
 	/* Mop up eventual mwait_play_dead() wreckage */
 	this_cpu_write(mwait_cpu_dead.status, 0);
 	this_cpu_write(mwait_cpu_dead.control, 0);
@@ -192,8 +190,34 @@ static void ap_starting(struct cpuhp_finish_sample *sample)
 	 * most boards.
 	 */
 	apic_ap_setup();
-	cpuhp_start_mark(sample, ST_APIC);
+}
 
+#ifdef HAVE_X86_BOOT_DISCOVERY
+static DEFINE_PER_CPU(struct x86_boot_identity, boot_identity);
+
+void x86_pub_prepare_local(struct x86_pub_target *p)
+{
+	cpuhp_pub_mark(p, 0);
+	ap_setup_local();
+	p->reads.verify = raw_cpu_read(boot_identity.verify);
+	x86_pub_read_caps(p);
+#ifdef CONFIG_HYPERV
+	if (p->hv_input)
+		x86_hv_pub_read_vp(p);
+#endif
+	cpuhp_pub_mark(p, 1);
+}
+#endif
+
+static void ap_starting(struct cpuhp_finish_sample *sample)
+{
+	int cpuid = smp_processor_id();
+
+#ifdef HAVE_X86_BOOT_DISCOVERY
+	if (likely(!raw_cpu_read(x86_pub_target)))
+#endif
+		ap_setup_local();
+	cpuhp_start_mark(sample, ST_APIC);
 	/* Save the processor parameters. */
 	identify_secondary_cpu(cpuid);
 	cpuhp_start_mark(sample, ST_IDENTIFIED);
@@ -315,6 +339,14 @@ static void notrace __noendbr start_secondary(void *unused)
 	speculative_store_bypass_ht_init();
 	cpuhp_start_mark(sample, ST_SSB);
 
+#if defined(HAVE_X86_BOOT_DISCOVERY) && defined(CONFIG_HYPERV)
+	if (unlikely(raw_cpu_read(x86_pub_target))) {
+		struct x86_pub_target *p = raw_cpu_read(x86_pub_target);
+
+		if (p->hv_input)
+			x86_hv_pub_commit_vp(p);
+	}
+#endif
 	/*
 	 * Lock vector_lock, set CPU online and bring the vector
 	 * allocator online. Online must be set with vector_lock held
@@ -741,7 +773,15 @@ static struct boot_peer_index __rcu *boot_peers;
 static unsigned int requested_discovery __initdata;
 static unsigned int admitted_discovery __initdata;
 bool x86_boot_id_active __read_mostly;
-static DEFINE_PER_CPU(struct x86_boot_identity, boot_identity);
+DEFINE_PER_CPU(struct x86_pub_target *, x86_pub_target);
+
+bool __init x86_boot_can_pubflow(void)
+{
+	/* No unaudited setup/cluster/vector operations in the target-local section. */
+	return x86_boot_can_pipeline() && IS_ENABLED(CONFIG_CONTEXT_TRACKING_IDLE) &&
+		!apic_is_disabled && !apic->dest_mode_logical && !apic->setup &&
+		!apic->init_apic_ldr && !apic->update_vector;
+}
 
 bool __init x86_boot_can_pipeline(void)
 {
