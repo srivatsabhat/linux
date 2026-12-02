@@ -136,11 +136,13 @@ struct irq_desc {
 
 #ifdef CONFIG_SPARSE_IRQ
 extern void irq_lock_sparse(void);
+bool irq_trylock_sparse(void);
 extern void irq_unlock_sparse(void);
 /* Conservative hint; inspect under irq_lock_sparse(). */
 bool irq_may_have_managed_irqs(void);
 #else
 static inline void irq_lock_sparse(void) { }
+static inline bool irq_trylock_sparse(void) { return true; }
 static inline void irq_unlock_sparse(void) { }
 static inline bool irq_may_have_managed_irqs(void) { return true; }
 extern struct irq_desc irq_desc[NR_IRQS];

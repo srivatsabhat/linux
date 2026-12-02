@@ -33,6 +33,7 @@
 #include <linux/kvm_types.h>
 
 #include <asm/apic.h>
+#include <asm/boot-discovery.h>
 #include <asm/stacktrace.h>
 #include <asm/msr.h>
 #include <asm/nmi.h>
@@ -1874,6 +1875,14 @@ static void x86_pmu_commit_starting(unsigned int cpu)
 	if (x86_pmu.cpu_starting)
 		x86_pmu.cpu_starting(cpu);
 }
+
+#ifdef HAVE_X86_BOOT_DISCOVERY
+bool __init x86_pmu_can_onekick(void)
+{
+	/* The legacy AMD NB hook looks up an owner through the not-yet-final online mask. */
+	return !x86_pmu.amd_nb_constraints;
+}
+#endif
 
 static int x86_pmu_starting_cpu(unsigned int cpu)
 {

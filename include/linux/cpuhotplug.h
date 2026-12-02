@@ -268,6 +268,8 @@ struct cpumask;
 #ifdef CONFIG_HOTPLUG_PARALLEL
 bool cpuhp_in_boot_cohort(unsigned int cpu);
 bool cpuhp_in_boot_activation(unsigned int cpu);
+bool cpuhp_in_onekick(unsigned int cpu);
+void sched_finish_onekick(void);
 bool cpuhp_in_starting_prefix(unsigned int cpu);
 bool cpuhp_boot_starting_requested(void);
 void sched_commit_starting_prefix(unsigned int cpu);
@@ -283,6 +285,7 @@ static inline void relay_boot_cohort_published(const struct cpumask *cpus) { }
 #endif
 #else
 static inline bool cpuhp_in_boot_cohort(unsigned int cpu) { return false; }
+static inline bool cpuhp_in_onekick(unsigned int cpu) { return false; }
 static inline bool cpuhp_in_boot_activation(unsigned int cpu) { return false; }
 static inline bool cpuhp_in_starting_prefix(unsigned int cpu) { return false; }
 static inline bool cpuhp_boot_starting_requested(void) { return false; }

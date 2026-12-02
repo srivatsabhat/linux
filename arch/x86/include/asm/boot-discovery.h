@@ -22,13 +22,24 @@ struct x86_pub_target {
 	void *hv_input, *hv_assist;
 	unsigned long hv_pfn;
 	atomic_t turn;
+	atomic_t kick_refs;
+	unsigned int child;
 	unsigned int cpu, group, actor, edges[7];
 	u32 vp;
-	bool sample, captured, used, hv_mapped, hv_done;
+	bool sample, captured, used, hv_mapped, hv_done, onekick;
 	bool made_input, made_assist;
+	bool thread_ready;
 };
 DECLARE_PER_CPU(struct x86_pub_target *, x86_pub_target);
 bool x86_boot_can_pubflow(void);
+bool x86_boot_can_onekick(void);
+#ifdef CONFIG_PERF_EVENTS
+bool x86_pmu_can_onekick(void);
+#else
+static inline bool x86_pmu_can_onekick(void) { return true; }
+#endif
+void cpuhp_onekick_starting(unsigned int cpu);
+void cpuhp_onekick_trace_starting(unsigned int cpu);
 void x86_pub_read_caps(struct x86_pub_target *p);
 void cpuhp_pub_mark(struct x86_pub_target *p, unsigned int edge);
 void x86_pub_prepare_local(struct x86_pub_target *p);

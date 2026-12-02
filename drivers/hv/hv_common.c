@@ -14,6 +14,7 @@
 
 #include <linux/types.h>
 #include <linux/acpi.h>
+#include <linux/atomic.h>
 #include <linux/export.h>
 #include <linux/bitfield.h>
 #include <linux/cpumask.h>
@@ -471,9 +472,10 @@ error:
 
 void hv_publish_vp_index(unsigned int cpu, u32 vp)
 {
-	/* Called by ordinary serialized hotplug or the one ordered boot AP. */
-	if (vp > READ_ONCE(hv_max_vp_index))
-		WRITE_ONCE(hv_max_vp_index, vp);
+	u32 highest = READ_ONCE(hv_max_vp_index);
+
+	while (highest < vp && !try_cmpxchg_relaxed(&hv_max_vp_index, &highest, vp))
+		cpu_relax();
 	/* Publish the input page and the new maximum before advertising the VP. */
 	smp_store_release(&hv_vp_index[cpu], vp);
 }

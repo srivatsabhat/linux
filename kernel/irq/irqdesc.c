@@ -437,6 +437,11 @@ void irq_lock_sparse(void)
 	mutex_lock(&sparse_irq_lock);
 }
 
+bool irq_trylock_sparse(void)
+{
+	return mutex_trylock(&sparse_irq_lock);
+}
+
 void irq_unlock_sparse(void)
 {
 	mutex_unlock(&sparse_irq_lock);

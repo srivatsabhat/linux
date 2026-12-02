@@ -59,6 +59,19 @@
 #endif
 
 #ifdef HAVE_X86_BOOT_DISCOVERY
+struct onekick_step {
+	unsigned int actor, enter, exit;
+	int (*cb)(unsigned int cpu);
+	int ret;
+};
+
+struct onekick_sample {
+	unsigned int start;
+	struct onekick_step steps[CPUHP_AP_ONLINE - CPUHP_AP_IDLE_DEAD];
+};
+
+static atomic_t onekick_seq = ATOMIC_INIT(0);
+
 struct combined_prefix_sample {
 	unsigned int actor;
 	struct {
@@ -75,6 +88,7 @@ struct combined_prefix_sample {
  * @activation:	Scheduler activation has been prepared for this CPU's group
  * @prefix_running:	The AP is executing the target-local STARTING prefix
  * @row_timing:	Trace callback entry and exit during grouped ONLINE steps
+ * @onekick:	This target is assigned to the single-kick boot path
  * @boot_group:	Boot group identifier used in trace records
  * @prefix_limit:	Last STARTING state included in the target-local prefix
  * @boot_assets:	Resources staged for this CPU's PREPARE callbacks, or NULL
@@ -82,6 +96,7 @@ struct combined_prefix_sample {
  * @row_notify:	Wake the row coordinator when this AP's posted work completes
  * @boot_parent_plus_one:	SMT primary CPU number plus one, or zero if none
  * @prefix_sample:	Optional trace record for prefix execution and ordered commit
+ * @one_sample:	Optional STARTING trace sample for single-kick boot
  * @local:	Optional trace record for AP-local startup before the ordered grant
  * @local.actor:	CPU executing the local startup phase
  * @local.enter:	Sequence number at entry to the local phase
@@ -121,7 +136,7 @@ struct cpuhp_cpu_state {
 	struct completion	done_up;
 	struct completion	done_down;
 #ifdef CONFIG_HOTPLUG_PARALLEL
-	bool cohort, activation, prefix_running, row_timing;
+	bool cohort, activation, prefix_running, row_timing, onekick;
 	unsigned int boot_group;
 	enum cpuhp_state prefix_limit;
 #endif
@@ -130,6 +145,7 @@ struct cpuhp_cpu_state {
 	bool wd_guard, row_notify;
 	unsigned int boot_parent_plus_one;
 	struct combined_prefix_sample *prefix_sample;
+	struct onekick_sample *one_sample;
 	struct {
 		unsigned int actor, enter, exit;
 		bool sample;
@@ -400,6 +416,11 @@ bool cpuhp_in_boot_activation(unsigned int cpu)
 	return READ_ONCE(per_cpu(cpuhp_state, cpu).activation);
 }
 
+bool cpuhp_in_onekick(unsigned int cpu)
+{
+	return READ_ONCE(per_cpu(cpuhp_state, cpu).onekick);
+}
+
 bool cpuhp_in_starting_prefix(unsigned int cpu)
 {
 	return READ_ONCE(per_cpu(cpuhp_state, cpu).prefix_running);
@@ -441,6 +462,12 @@ static int cpuhp_invoke_callback(unsigned int cpu, enum cpuhp_state state,
 
 	if (st->fail == state) {
 		st->fail = CPUHP_INVALID;
+#if defined(HAVE_X86_BOOT_DISCOVERY) && defined(CONFIG_PROVE_LOCKING)
+		if (st->onekick) {
+			trace_cpuhp_enter(cpu, st->target, state, step->startup.single);
+			trace_cpuhp_exit(cpu, st->state, state, -EAGAIN);
+		}
+#endif
 		return -EAGAIN;
 	}
 
@@ -455,7 +482,22 @@ static int cpuhp_invoke_callback(unsigned int cpu, enum cpuhp_state state,
 
 		finish_first(st, state, bringup);
 		trace_cpuhp_enter(cpu, st->target, state, cb);
-		ret = cb(cpu);
+#ifdef HAVE_X86_BOOT_DISCOVERY
+		if (unlikely(st->one_sample && bringup && state >= CPUHP_AP_IDLE_DEAD &&
+			     state < CPUHP_AP_ONLINE)) {
+			struct onekick_step *s = &st->one_sample->steps[state - CPUHP_AP_IDLE_DEAD];
+
+			s->actor = raw_smp_processor_id();
+			if (s->actor != cpu || current != idle_thread_get(cpu) || !irqs_disabled())
+				panic("CPUHP onekick: invalid STARTING context on CPU%u", cpu);
+			s->cb = cb;
+			s->enter = atomic_inc_return(&onekick_seq);
+			ret = cb(cpu);
+			s->ret = ret;
+			s->exit = atomic_inc_return(&onekick_seq);
+		} else
+#endif
+			ret = cb(cpu);
 		trace_cpuhp_exit(cpu, st->state, state, ret);
 		if (state == CPUHP_AP_ACTIVE && bringup)
 			finish_mark(st, FT_LAST);
@@ -562,6 +604,114 @@ static atomic_t boot_local_seq = ATOMIC_INIT(0);
 static atomic_t boot_callback_seq = ATOMIC_INIT(0);
 static atomic_t pub_seq = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(row_wait);
+
+struct onekick_run {
+	struct cpumask eligible, full, blocked, batch;
+	struct cpumask caps, inputs, assists, mapped, enabled;
+	struct onekick_sample *samples;
+	atomic_t outstanding;
+	unsigned int sent;
+	bool hv;
+};
+
+static struct onekick_run *one_run __read_mostly;
+static DECLARE_WAIT_QUEUE_HEAD(onekick_wait);
+
+enum onekick_phase {
+	ONE_KICK = 1, ONE_START, ONE_RESOURCE, ONE_HANDOFF, ONE_FULL, ONE_ERROR, ONE_INSPECT,
+};
+
+static void onekick_event(unsigned int cpu, enum onekick_phase phase, int ret)
+{
+	if (trace_cpuhp_onekick_enabled())
+		trace_cpuhp_onekick(cpu, phase, ret, atomic_inc_return(&onekick_seq));
+}
+
+static void onekick_retire_transport(struct x86_pub_target *p)
+{
+	/* Transport return and AP arrival can occur in either order. Neither waits. */
+	if (atomic_dec_and_test(&p->kick_refs))
+		arch_cpuhp_cleanup_kick_cpu(p->cpu);
+}
+
+void cpuhp_onekick_starting(unsigned int cpu)
+{
+	struct x86_pub_target *p = raw_cpu_read(x86_pub_target);
+	struct onekick_sample *s = raw_cpu_read(cpuhp_state.one_sample);
+
+	if (s) {
+		if (p->cpu != cpu || current != idle_thread_get(cpu) || !irqs_disabled())
+			panic("CPUHP onekick: invalid native START context on CPU%u", cpu);
+		s->start = atomic_inc_return(&onekick_seq);
+	}
+	onekick_retire_transport(p);
+	x86_pub_prepare_local(p);
+}
+
+void cpuhp_onekick_trace_starting(unsigned int cpu)
+{
+	struct onekick_sample *s = raw_cpu_read(cpuhp_state.one_sample);
+	unsigned int i;
+
+	if (!s)
+		return;
+	/* Ordinary tracepoints intentionally suppress events from offline CPUs. */
+	trace_cpuhp_onekick(cpu, ONE_START, 0, s->start);
+	for (i = 0; i < ARRAY_SIZE(s->steps); i++) {
+		struct onekick_step *step = &s->steps[i];
+
+		if (step->enter)
+			trace_cpuhp_onekick_step(cpu, step->actor, i + CPUHP_AP_IDLE_DEAD,
+						 step->cb, step->enter, step->exit, step->ret);
+	}
+}
+
+static void onekick_terminal(unsigned int cpu, struct cpuhp_cpu_state *st)
+{
+	struct x86_pub_target *p = raw_cpu_read(x86_pub_target);
+	struct onekick_run *run = READ_ONCE(one_run);
+	unsigned int child = p->child;
+	int ret = st->result;
+
+	if (ret) {
+		/* The failing single-instance step did not commit. Leave rollback to the BP. */
+		st->state--;
+		onekick_event(cpu, ONE_ERROR, ret);
+	} else {
+		if (!cpu_online(cpu) || !cpu_active(cpu) || st->state != CPUHP_ONLINE)
+			panic("CPUHP onekick: CPU%u incomplete local activation", cpu);
+		onekick_event(cpu, ONE_FULL, 0);
+	}
+	if (p->used)
+		cpumask_set_cpu(cpu, &run->caps);
+	if (run->hv) {
+		if (p->made_input)
+			cpumask_set_cpu(cpu, &run->inputs);
+		if (p->made_assist)
+			cpumask_set_cpu(cpu, &run->assists);
+		if (p->hv_mapped)
+			cpumask_set_cpu(cpu, &run->mapped);
+		if (p->hv_done)
+			cpumask_set_cpu(cpu, &run->enabled);
+	}
+	WRITE_ONCE(st->wd_guard, false);
+	st->one_sample = NULL;
+	WRITE_ONCE(st->cohort, false);
+	WRITE_ONCE(st->onekick, false);
+	raw_cpu_write(x86_pub_target, NULL);
+	if (!ret) {
+		/* Release the completed state before this AP can be selected as a helper. */
+		smp_mb__before_atomic();
+		cpumask_set_cpu(cpu, &run->full);
+		if (child < nr_cpu_ids) {
+			/* Publish the completed primary before exposing its SMT sibling. */
+			smp_mb__before_atomic();
+			cpumask_set_cpu(child, &run->eligible);
+		}
+	}
+	if (atomic_dec_and_test(&run->outstanding) || (!ret && child < nr_cpu_ids))
+		wake_up(&onekick_wait);
+}
 
 bool cpuhp_boot_wd_guard(unsigned int cpu)
 {
@@ -802,6 +952,8 @@ void cpuhp_ap_sync_alive(void)
 #ifdef HAVE_X86_BOOT_DISCOVERY
 	if (unlikely(READ_ONCE(x86_boot_id_active)))
 		x86_boot_capture_identity(st, SYNC_STATE_ALIVE);
+	if (unlikely(cpuhp_in_onekick(raw_smp_processor_id())))
+		return;
 	if (unlikely(READ_ONCE(cpuhp_boot_pipeline))) {
 		boot_local_wait(raw_cpu_ptr(&cpuhp_state));
 		return;
@@ -1586,6 +1738,11 @@ end:
 	if (!st->should_run) {
 #ifdef HAVE_X86_BOOT_DISCOVERY
 		bool notify = READ_ONCE(st->row_notify);
+
+		if (unlikely(READ_ONCE(st->onekick))) {
+			onekick_terminal(cpu, st);
+			return;
+		}
 #endif
 
 		finish_mark(st, FT_ACK);
@@ -2113,6 +2270,20 @@ void cpuhp_online_idle(enum cpuhp_state state)
 	st->state = CPUHP_AP_ONLINE_IDLE;
 	finish_mark(st, FT_IDLE_NOTIFY);
 #ifdef HAVE_X86_BOOT_DISCOVERY
+	if (unlikely(READ_ONCE(st->onekick))) {
+		struct x86_pub_target *p = raw_cpu_read(x86_pub_target);
+		unsigned int cpu = raw_smp_processor_id();
+
+		/* The producer publishes the parked thread's final CPU binding. */
+		while (!smp_load_acquire(&p->thread_ready))
+			cpu_relax();
+		onekick_event(cpu, ONE_RESOURCE, 0);
+		onekick_event(cpu, ONE_HANDOFF, 0);
+		/* The hotplug thread must see ONLINE_IDLE before its first callback. */
+		smp_store_release(&st->should_run, true);
+		kthread_boot_unpark_bound(st->thread);
+		return;
+	}
 	if (unlikely(raw_cpu_read(x86_pub_target))) {
 		struct x86_pub_target *p = raw_cpu_read(x86_pub_target);
 
@@ -2398,7 +2569,23 @@ static int __init parse_rowflow(char *arg)
 }
 early_param("cpuhp.rowflow", parse_rowflow);
 
+static bool onekick_requested __initdata;
+
+static int __init parse_onekick(char *arg)
+{
+	return arg ? kstrtobool(arg, &onekick_requested) : -EINVAL;
+}
+early_param("cpuhp.onekick", parse_onekick);
+
 #ifdef CONFIG_PROVE_LOCKING
+static unsigned int one_fail_cpu __initdata = UINT_MAX;
+
+static int __init parse_one_fail(char *arg)
+{
+	return arg ? kstrtouint(arg, 0, &one_fail_cpu) : -EINVAL;
+}
+early_param("cpuhp.onekick_test_fail", parse_one_fail);
+
 /* Exercise boot rollback after a complete group has passed ONLINE_IDLE. */
 static bool pub_test_fail __initdata;
 
@@ -3813,6 +4000,305 @@ static bool __init boot_ready_mask(struct boot_ready *ctx, const struct cpumask 
 	return !failed && ctx->failures == helper_errors;
 }
 
+static void __init onekick_send(struct work_struct *work)
+{
+	struct boot_send *tx = container_of(work, struct boot_send, work);
+	unsigned int cpu = tx->cpu;
+	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+	struct x86_pub_target *p = READ_ONCE(per_cpu(x86_pub_target, cpu));
+	struct onekick_run *run = READ_ONCE(one_run);
+	int ret;
+
+	migrate_disable();
+	if (raw_smp_processor_id() != tx->owner)
+		panic("CPUHP onekick: lost sender CPU%u for CPU%u", tx->owner, cpu);
+	onekick_event(cpu, ONE_KICK, 0);
+	ret = x86_boot_send_kick(cpu, &tx->kick);
+	if (ret)
+		panic("CPUHP onekick: CPU%u unconfirmed native send (%d); not retrying", cpu, ret);
+	onekick_retire_transport(p);
+	/* Now overlap the parked thread's final affinity setup with real native startup. */
+	if (!kthread_boot_bind_parked(st->thread, cpu))
+		panic("CPUHP onekick: CPU%u has no parked hotplug thread", cpu);
+	/* Publish the binding to the target idle task, not a phase grant. */
+	smp_store_release(&p->thread_ready, true);
+	migrate_enable();
+	if (atomic_dec_and_test(&run->outstanding))
+		wake_up(&onekick_wait);
+}
+
+static bool __init onekick_callbacks_ok(struct onekick_run *run)
+{
+	enum cpuhp_state i;
+
+	if (!combined_can_group())
+		return false;
+	for (i = CPUHP_AP_IDLE_DEAD; i < CPUHP_AP_ONLINE; i++) {
+		struct cpuhp_step *s = cpuhp_get_step(i);
+
+		if (!cpuhp_step_empty(true, s) &&
+		    (s->multi_instance || (s->bulk != CPUHP_BULK_START_LOCAL &&
+					   s->bulk != CPUHP_BULK_START_PMU_TAIL)))
+			return false;
+	}
+	for (i = CPUHP_AP_ONLINE_IDLE + 1; i < CPUHP_ONLINE; i++) {
+		struct cpuhp_step *s = cpuhp_get_step(i);
+
+		if (cpuhp_step_empty(true, s) || s->bulk != CPUHP_BULK_ORDERED)
+			continue;
+		switch (i) {
+#ifdef CONFIG_HYPERV
+		case CPUHP_AP_HYPERV_ONLINE:
+			if (s->multi_instance || !x86_hv_pub_supported(s->startup.single))
+				return false;
+			run->hv = true;
+			break;
+#endif
+		case CPUHP_AP_WATCHDOG_ONLINE:
+			if (s->startup.single != lockup_detector_online_cpu)
+				return false;
+			break;
+		case CPUHP_AP_IRQ_AFFINITY_ONLINE:
+			if (s->startup.single != irq_affinity_online_cpu)
+				return false;
+			break;
+		case CPUHP_AP_WORKQUEUE_ONLINE:
+			if (s->startup.single != workqueue_online_cpu)
+				return false;
+			break;
+		case CPUHP_AP_ACTIVE:
+			if (s->startup.single != sched_cpu_activate)
+				return false;
+			break;
+		default:
+			return false;
+		}
+	}
+	return true;
+}
+
+static void __init onekick_launch(struct boot_ready *ctx, struct onekick_run *run,
+				  unsigned int cpu)
+{
+	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+	struct boot_send *tx = &ctx->tx[cpu];
+	struct boot_stage *s = &ctx->stages[cpu];
+	struct x86_pub_target *p = &ctx->pub[cpu];
+	int ret;
+
+	if (s->queued)
+		flush_work(&s->work);
+	else
+		boot_stage_work(&s->work);
+	WRITE_ONCE(st->boot_assets, &s->assets);
+	WRITE_ONCE(st->cohort, true);
+	ret = cpu_up_cpuslocked(cpu, 0, CPUHP_BP_KICK_AP - 1);
+	WRITE_ONCE(st->boot_assets, NULL);
+	boot_stage_discard(s);
+	if (!ret && (!st->thread || (run->hv && (!p->hv_input || !p->hv_assist))))
+		ret = -ENOMEM;
+	if (!ret && !cpuhp_can_boot_ap(cpu))
+		ret = -EBUSY;
+	if (!ret)
+		ret = x86_boot_prepare_kick(cpu, idle_thread_get(cpu), &tx->kick);
+	if (ret) {
+		WRITE_ONCE(st->cohort, false);
+		cpuhp_set_state(cpu, st, CPUHP_OFFLINE);
+		if (cpuhp_invoke_callback_range(false, cpu, st, CPUHP_OFFLINE))
+			panic("CPUHP onekick: CPU%u PREPARE rollback failed", cpu);
+		st->result = ret;
+		return;
+	}
+
+	cpuhp_set_state(cpu, st, CPUHP_ONLINE);
+	st->state = CPUHP_BRINGUP_CPU;
+	st->result = 0;
+	st->one_sample = run->samples ? &run->samples[cpu] : NULL;
+	p->cpu = cpu;
+	p->onekick = true;
+	atomic_set(&p->kick_refs, 2);
+	x86_boot_discovery_arm(cpu);
+	WRITE_ONCE(per_cpu(x86_pub_target, cpu), p);
+	WRITE_ONCE(st->wd_guard, true);
+	WRITE_ONCE(st->onekick, true);
+#ifdef CONFIG_PROVE_LOCKING
+	if (cpu == one_fail_cpu)
+		st->fail = CPUHP_AP_RANDOM_ONLINE;
+#endif
+	tx->cpu = cpu;
+	tx->owner = s->owner;
+	run->sent++;
+	atomic_add(2, &run->outstanding);
+	if (tx->owner == get_boot_cpu_id()) {
+		onekick_send(&tx->work);
+	} else {
+		INIT_WORK(&tx->work, onekick_send);
+		if (!queue_work_on(tx->owner, ctx->send_wq, &tx->work))
+			panic("CPUHP onekick: duplicate native request for CPU%u", cpu);
+	}
+}
+
+static void __init onekick_epoch(struct boot_ready *ctx, struct onekick_run *run,
+				 const struct cpumask *intended)
+{
+	unsigned int bp = get_boot_cpu_id(), cpu, width, owner = bp;
+
+	ctx->stage_rings = boot_ring_shapes(&ctx->nr_rings);
+	for (;;) {
+		if (cpumask_empty(&run->eligible)) {
+			/* The final decrement publishes each target's terminal status. */
+			if (!atomic_read_acquire(&run->outstanding) &&
+			    cpumask_empty(&run->eligible))
+				break;
+			if (!wait_event_timeout(onekick_wait, !cpumask_empty(&run->eligible) ||
+						!atomic_read_acquire(&run->outstanding), 10 * HZ)) {
+				cpumask_andnot(&run->batch, intended, &run->full);
+				panic("CPUHP onekick: unresolved CPUs %*pbl; refusing unsafe retry",
+				      cpumask_pr_args(&run->batch));
+			}
+			continue;
+		}
+		width = max(4U, cpumask_weight(&run->full));
+		cpumask_clear(&run->batch);
+		for_each_cpu(cpu, &run->eligible) {
+			if (!cpumask_test_and_clear_cpu(cpu, &run->eligible))
+				continue;
+			if (run->hv)
+				ctx->pub[cpu].cpu = cpu;
+			owner = cpumask_next_wrap(owner, &run->full);
+			boot_stage_init(ctx, &ctx->stages[cpu], cpu, owner);
+			if (owner != bp)
+				boot_stage_queue(ctx, &ctx->stages[cpu]);
+			cpumask_set_cpu(cpu, &run->batch);
+			if (!--width)
+				break;
+		}
+		for_each_cpu(cpu, &run->batch)
+			onekick_launch(ctx, run, cpu);
+	}
+	/* Worker callbacks may be returning, but no new requests can appear. */
+	flush_workqueue(ctx->send_wq);
+	kfree(ctx->stage_rings);
+	ctx->stage_rings = NULL;
+	ctx->nr_rings = 0;
+}
+
+static bool __init onekick_boot(struct boot_ready *ctx, unsigned int max_cpus)
+{
+	static struct cpumask intended __initdata;
+	const struct cpumask *primary = cpuhp_get_primary_thread_mask();
+	unsigned int bp = get_boot_cpu_id(), left, cpu, first_sibling, inspected = 0;
+	struct onekick_run *run;
+	bool handled = false;
+
+	if (!onekick_requested || !ctx->pub || ctx->flow || !cpuhp_smt_aware() ||
+	    !topology_is_primary_thread(bp) || !x86_boot_can_onekick())
+		return false;
+	left = max_cpus - min(max_cpus, num_online_cpus());
+	if (!left)
+		return false;
+	run = kzalloc_obj(*run);
+	if (!run)
+		return false;
+	if (trace_cpuhp_onekick_enabled() && trace_cpuhp_onekick_step_enabled()) {
+		run->samples = kvcalloc(nr_cpu_ids, sizeof(*run->samples), GFP_KERNEL);
+		if (!run->samples)
+			goto free;
+	}
+	cpumask_clear(&intended);
+	for_each_cpu_and(cpu, cpu_present_mask, primary) {
+		if (cpu == bp)
+			continue;
+		cpumask_set_cpu(cpu, &intended);
+		if (!--left)
+			break;
+	}
+	if (left) {
+		for_each_cpu_andnot(cpu, cpu_present_mask, primary) {
+			cpumask_set_cpu(cpu, &intended);
+			if (!--left)
+				break;
+		}
+	}
+	for_each_cpu(cpu, &intended) {
+		if (!cpu_possible(cpu) || try_online_node(cpu_to_node(cpu)))
+			goto free;
+		ctx->pub[cpu].child = nr_cpu_ids;
+	}
+	ctx->pub[bp].child = nr_cpu_ids;
+	cpu_maps_update_begin();
+	cpus_write_lock();
+	if (cpu_hotplug_disabled || num_online_cpus() != 1 || !onekick_callbacks_ok(run))
+		goto unlock;
+	for_each_cpu(cpu, &intended) {
+		struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+		int parent;
+
+		if (!cpu_bootable(cpu) || st->state != CPUHP_OFFLINE || st->fail != CPUHP_INVALID ||
+		    cpumask_test_cpu(cpu, &cpus_booted_once_mask))
+			goto unlock;
+		if (cpumask_test_cpu(cpu, primary))
+			continue;
+		parent = topology_get_primary_thread(cpu);
+		if (parent < 0 || parent >= nr_cpu_ids || !cpumask_test_cpu(parent, primary) ||
+		    (parent != bp && !cpumask_test_cpu(parent, &intended)) ||
+		    ctx->pub[parent].child != nr_cpu_ids)
+			goto unlock;
+		ctx->pub[parent].child = cpu;
+	}
+	cpumask_set_cpu(bp, &run->full);
+	ctx->pub_hv = run->hv;
+	WRITE_ONCE(one_run, run);
+	first_sibling = ctx->pub[bp].child;
+	if (first_sibling < nr_cpu_ids) {
+		/* First SMT activation changes live mitigations outside the CPU writer. */
+		cpumask_set_cpu(first_sibling, &run->eligible);
+		onekick_epoch(ctx, run, &intended);
+		cpus_write_unlock();
+		arch_smt_update();
+		cpus_write_lock();
+		if (!cpumask_test_cpu(first_sibling, &run->full))
+			goto finish;
+	}
+	cpumask_and(&run->eligible, primary, &intended);
+	onekick_epoch(ctx, run, &intended);
+finish:
+	relay_boot_cohort_published(&intended);
+	page_alloc_boot_cohort_done();
+	sched_finish_onekick();
+	cpumask_andnot(&run->blocked, &intended, &run->full);
+	cpus_write_unlock();
+	for_each_cpu(cpu, &run->blocked) {
+		struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+		struct x86_pub_target *p = &ctx->pub[cpu];
+
+		inspected++;
+		onekick_event(cpu, ONE_INSPECT, st->result ? st->result : -EHOSTDOWN);
+		if (cpu_online(cpu) && _cpu_down(cpu, 0, CPUHP_OFFLINE))
+			panic("CPUHP onekick: CPU%u could not roll back", cpu);
+		kfree(p->hv_input);
+		vfree(p->hv_assist);
+	}
+	arch_smt_update();
+	cpus_write_lock();
+	pr_info("CPUHP onekick: intended=%u kicked=%u full=%u failed=%u inspected=%u\n",
+		cpumask_weight(&intended), run->sent, cpumask_weight(&run->full) - 1,
+		cpumask_weight(&run->blocked), inspected);
+	pr_info("CPUHP onekick assets: caps=%u inputs=%u assists=%u mapped=%u enabled=%u\n",
+		cpumask_weight(&run->caps), cpumask_weight(&run->inputs),
+		cpumask_weight(&run->assists), cpumask_weight(&run->mapped),
+		cpumask_weight(&run->enabled));
+	WRITE_ONCE(one_run, NULL);
+	handled = true;
+unlock:
+	cpus_write_unlock();
+	cpu_maps_update_done();
+free:
+	kvfree(run->samples);
+	kfree(run);
+	return handled;
+}
+
 static bool __init cpuhp_ready_boot(unsigned int max_cpus)
 {
 	struct boot_ready ctx = { .owner = nr_cpu_ids };
@@ -3897,6 +4383,13 @@ static bool __init cpuhp_ready_boot(unsigned int max_cpus)
 			pr_info("CPUHP pipeline: unsupported native setup; retaining prep\n");
 	}
 	kthread_init_work(&ctx.work, boot_ready_finish);
+	if (onekick_boot(&ctx, max_cpus)) {
+		WRITE_ONCE(cpuhp_boot_pipeline, false);
+		kvfree(ctx.pub);
+		kvfree(ctx.prefix_samples);
+		kfree(ctx.group);
+		goto free_workers;
+	}
 	if (ctx.combined && cpuhp_smt_aware() && x86_boot_can_mix_threads() &&
 	    topology_is_primary_thread(get_boot_cpu_id())) {
 		const struct cpumask *primary = cpuhp_get_primary_thread_mask();
@@ -3997,6 +4490,7 @@ done:
 		kvfree(ctx.prefix_samples);
 		kfree(ctx.group);
 	}
+free_workers:
 	if (ctx.worker)
 		kthread_destroy_worker(ctx.worker);
 	if (ctx.send_wq)

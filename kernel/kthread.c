@@ -563,11 +563,12 @@ struct task_struct *kthread_create_on_node(int (*threadfn)(void *data),
 }
 EXPORT_SYMBOL(kthread_create_on_node);
 
-static void __kthread_bind_mask(struct task_struct *p, const struct cpumask *mask, unsigned int state)
+static bool __kthread_bind_mask(struct task_struct *p, const struct cpumask *mask,
+				unsigned int state)
 {
 	if (!wait_task_inactive(p, state)) {
 		WARN_ON(1);
-		return;
+		return false;
 	}
 
 	scoped_guard (raw_spinlock_irqsave, &p->pi_lock)
@@ -575,6 +576,7 @@ static void __kthread_bind_mask(struct task_struct *p, const struct cpumask *mas
 
 	/* It's safe because the task is inactive. */
 	p->flags |= PF_NO_SETAFFINITY;
+	return true;
 }
 
 static void __kthread_bind(struct task_struct *p, unsigned int cpu, unsigned int state)
@@ -658,6 +660,27 @@ bool kthread_is_per_cpu(struct task_struct *p)
 
 	return test_bit(KTHREAD_IS_PER_CPU, &kthread->flags);
 }
+
+#ifdef CONFIG_HOTPLUG_PARALLEL
+bool __init kthread_boot_bind_parked(struct task_struct *k, unsigned int cpu)
+{
+	struct kthread *kt = to_kthread(k);
+
+	return kt->cpu == cpu && test_bit(KTHREAD_IS_PER_CPU, &kt->flags) &&
+		test_bit(KTHREAD_SHOULD_PARK, &kt->flags) &&
+		__kthread_bind_mask(k, cpumask_of(cpu), TASK_PARKED);
+}
+
+void kthread_boot_unpark_bound(struct task_struct *k)
+{
+	struct kthread *kt = to_kthread(k);
+
+	if (kt->cpu != raw_smp_processor_id() ||
+	    !test_and_clear_bit(KTHREAD_SHOULD_PARK, &kt->flags))
+		panic("CPUHP: invalid prebound hotplug thread");
+	wake_up_state(k, TASK_PARKED);
+}
+#endif
 
 /**
  * kthread_unpark - unpark a thread created by kthread_create().

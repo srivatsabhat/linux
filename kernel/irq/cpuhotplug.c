@@ -10,6 +10,7 @@
  * published by the Free Software Foundation.
  */
 #include <linux/interrupt.h>
+#include <linux/cpuhotplug.h>
 #include <linux/ratelimit.h>
 #include <linux/irq.h>
 #include <linux/sched/isolation.h>
@@ -233,10 +234,13 @@ int irq_affinity_online_cpu(unsigned int cpu)
 	struct irq_desc *desc;
 
 	irq_lock_sparse();
+	if (cpuhp_in_onekick(cpu) && !irq_may_have_managed_irqs())
+		goto unlock;
 	for_each_active_irq_desc(desc) {
 		scoped_guard(raw_spinlock_irq, &desc->lock)
 			irq_restore_affinity_of_irq(desc, cpu);
 	}
+unlock:
 	irq_unlock_sparse();
 
 	return 0;

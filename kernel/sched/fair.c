@@ -15045,7 +15045,7 @@ void sched_balance_trigger(struct rq *rq)
 
 static void rq_online_fair(struct rq *rq)
 {
-	if (!cpuhp_in_boot_activation(cpu_of(rq)))
+	if (!cpuhp_in_boot_activation(cpu_of(rq)) && !cpuhp_in_onekick(cpu_of(rq)))
 		update_sysctl();
 
 	update_runtime_enabled(rq);

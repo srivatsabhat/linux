@@ -37,6 +37,52 @@ TRACE_EVENT(cpuhp_smp_init,
 	TP_printk("phase: %s", __entry->start ? "start" : "done")
 );
 
+TRACE_EVENT(cpuhp_onekick,
+	TP_PROTO(unsigned int cpu, unsigned int phase, int result, unsigned int seq),
+	TP_ARGS(cpu, phase, result, seq),
+	TP_STRUCT__entry(
+		__field(unsigned int, cpu)
+		__field(unsigned int, phase)
+		__field(int, result)
+		__field(unsigned int, seq)
+	),
+	TP_fast_assign(
+		__entry->cpu = cpu;
+		__entry->phase = phase;
+		__entry->result = result;
+		__entry->seq = seq;
+	),
+	TP_printk("target=%u phase=%u result=%d seq=%u", __entry->cpu, __entry->phase,
+		  __entry->result, __entry->seq)
+);
+
+TRACE_EVENT(cpuhp_onekick_step,
+	TP_PROTO(unsigned int cpu, unsigned int actor, unsigned int step, void *cb,
+		 unsigned int enter, unsigned int exit, int result),
+	TP_ARGS(cpu, actor, step, cb, enter, exit, result),
+	TP_STRUCT__entry(
+		__field(unsigned int, cpu)
+		__field(unsigned int, actor)
+		__field(unsigned int, step)
+		__field(void *, cb)
+		__field(unsigned int, enter)
+		__field(unsigned int, exit)
+		__field(int, result)
+	),
+	TP_fast_assign(
+		__entry->cpu = cpu;
+		__entry->actor = actor;
+		__entry->step = step;
+		__entry->cb = cb;
+		__entry->enter = enter;
+		__entry->exit = exit;
+		__entry->result = result;
+	),
+	TP_printk("target=%u actor=%u step=%u cb=%ps enter=%u exit=%u result=%d",
+		  __entry->cpu, __entry->actor, __entry->step, __entry->cb,
+		  __entry->enter, __entry->exit, __entry->result)
+);
+
 TRACE_EVENT(cpuhp_rowflow,
 	TP_PROTO(unsigned int group, unsigned int cpu, unsigned int op,
 		 unsigned int value, unsigned int seq),

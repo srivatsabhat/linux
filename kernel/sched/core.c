@@ -8845,7 +8845,8 @@ static void sched_rq_cpu_starting(unsigned int cpu)
 	struct rq *rq = cpu_rq(cpu);
 
 	rq->calc_load_update = calc_load_update;
-	update_max_interval();
+	if (!cpuhp_in_onekick(cpu))
+		update_max_interval();
 }
 
 int sched_cpu_starting(unsigned int cpu)
@@ -8861,6 +8862,12 @@ int sched_cpu_starting(unsigned int cpu)
 }
 
 #ifdef CONFIG_HOTPLUG_PARALLEL
+void __init sched_finish_onekick(void)
+{
+	update_max_interval();
+	sched_init_granularity();
+}
+
 void sched_commit_starting_prefix(unsigned int cpu)
 {
 	/* SMT links now exist. Keep the shared interval and tick setup ordered. */

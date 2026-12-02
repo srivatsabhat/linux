@@ -115,6 +115,10 @@ void *kthread_data(struct task_struct *k);
 void *kthread_probe_data(struct task_struct *k);
 int kthread_park(struct task_struct *k);
 void kthread_unpark(struct task_struct *k);
+#ifdef CONFIG_HOTPLUG_PARALLEL
+bool kthread_boot_bind_parked(struct task_struct *k, unsigned int cpu);
+void kthread_boot_unpark_bound(struct task_struct *k);
+#endif
 void kthread_parkme(void);
 #define kthread_exit(result) do_exit(result)
 void kthread_complete_and_exit(struct completion *, long) __noreturn;

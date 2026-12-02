@@ -1067,6 +1067,16 @@ Kernel parameters
 			STARTING prefixes and independent ONLINE callbacks across
 			targets, coalescing mask-wide updates. Default: disabled.
 
+	cpuhp.onekick=	[X86-64,EARLY] Boot eligible AMD guest CPUs from one native
+			start request. Each admitted target runs its STARTING
+			and ONLINE callbacks and records full activation itself.
+			The CPU hotplug thread must have completed its binding;
+			a secondary SMT thread requires its own active primary.
+			The boot CPU waits for the selected set and handles
+			failures; runtime hotplug retains the normal protocol.
+			Requires ready=prep, pipeline, combined and pubflow.
+			Default: off.
+
 	cpuhp.rowflow=	[X86-64,EARLY] With pubflow enabled, run watchdog setup
 			on its own CPU, guard shared hard-detector registration,
 			and avoid a thread wakeup for excluded CPUs. Recheck

@@ -59,6 +59,8 @@
 #include <linux/overflow.h>
 #include <linux/stackprotector.h>
 #include <linux/cpuhotplug.h>
+#include <linux/context_tracking.h>
+#include <linux/irq.h>
 #include <linux/cpuhp-start-timing.h>
 #include <linux/mc146818rtc.h>
 #include <linux/acpi.h>
@@ -194,6 +196,15 @@ static void ap_setup_local(void)
 
 #ifdef HAVE_X86_BOOT_DISCOVERY
 static DEFINE_PER_CPU(struct x86_boot_identity, boot_identity);
+/* Canonical identification copies and reduces boot_cpu_data; topology also writes it. */
+static DEFINE_RAW_SPINLOCK(boot_cpuinfo_lock);
+
+static bool autonomous_ap(void)
+{
+	struct x86_pub_target *p = raw_cpu_read(x86_pub_target);
+
+	return p && p->onekick;
+}
 
 void x86_pub_prepare_local(struct x86_pub_target *p)
 {
@@ -207,6 +218,8 @@ void x86_pub_prepare_local(struct x86_pub_target *p)
 #endif
 	cpuhp_pub_mark(p, 1);
 }
+#else
+static inline bool autonomous_ap(void) { return false; }
 #endif
 
 static void ap_starting(struct cpuhp_finish_sample *sample)
@@ -214,10 +227,16 @@ static void ap_starting(struct cpuhp_finish_sample *sample)
 	int cpuid = smp_processor_id();
 
 #ifdef HAVE_X86_BOOT_DISCOVERY
+	bool local = autonomous_ap();
+
 	if (likely(!raw_cpu_read(x86_pub_target)))
 #endif
 		ap_setup_local();
 	cpuhp_start_mark(sample, ST_APIC);
+#ifdef HAVE_X86_BOOT_DISCOVERY
+	if (local)
+		raw_spin_lock(&boot_cpuinfo_lock);
+#endif
 	/* Save the processor parameters. */
 	identify_secondary_cpu(cpuid);
 	cpuhp_start_mark(sample, ST_IDENTIFIED);
@@ -227,6 +246,10 @@ static void ap_starting(struct cpuhp_finish_sample *sample)
 	 * notify_cpu_starting().
 	 */
 	set_cpu_sibling_map(cpuid);
+#ifdef HAVE_X86_BOOT_DISCOVERY
+	if (local)
+		raw_spin_unlock(&boot_cpuinfo_lock);
+#endif
 	cpuhp_start_mark(sample, ST_SIBLINGS);
 
 	ap_init_aperfmperf();
@@ -265,6 +288,7 @@ static void ap_calibrate_delay(void)
 static void notrace __noendbr start_secondary(void *unused)
 {
 	struct cpuhp_finish_sample *sample;
+	bool local;
 
 	/*
 	 * Don't put *anything* except direct CPU state initialization
@@ -317,6 +341,11 @@ static void notrace __noendbr start_secondary(void *unused)
 		cpuhp_boot_local_join();
 #endif
 	rcutree_report_cpu_starting(raw_smp_processor_id());
+	local = autonomous_ap();
+#ifdef HAVE_X86_BOOT_DISCOVERY
+	if (local)
+		cpuhp_onekick_starting(raw_smp_processor_id());
+#endif
 	sample = cpuhp_start_slot();
 	cpuhp_start_mark(sample, ST_RCU_READY);
 	x86_cpuinit.early_percpu_clock_init();
@@ -333,7 +362,14 @@ static void notrace __noendbr start_secondary(void *unused)
 	 * This allows to skip the calibration when TSC is synchronized
 	 * across sockets.
 	 */
-	ap_calibrate_delay();
+#ifdef HAVE_X86_BOOT_DISCOVERY
+	if (local) {
+		/* Calibration writes the global LPJ and can read a package peer's LPJ. */
+		guard(raw_spinlock)(&boot_cpuinfo_lock);
+		ap_calibrate_delay();
+	} else
+#endif
+		ap_calibrate_delay();
 	cpuhp_start_mark(sample, ST_DELAY);
 
 	speculative_store_bypass_ht_init();
@@ -353,10 +389,32 @@ static void notrace __noendbr start_secondary(void *unused)
 	 * to prevent a concurrent irq setup/teardown from seeing a
 	 * half valid vector space.
 	 */
+	if (local) {
+		/*
+		 * Retain sparse descriptor exclusion while installing the legacy
+		 * vectors. This is the AP's idle task, not interrupt context.
+		 * It cannot sleep. Do not hold up an RCU waiter while contended.
+		 */
+		while (!irq_trylock_sparse()) {
+			unsigned long flags = current->flags;
+
+			current->flags |= PF_IDLE;
+			ct_idle_enter();
+			cpu_relax();
+			ct_idle_exit();
+			current_restore_flags(flags, PF_IDLE);
+		}
+	}
 	lock_vector_lock();
 	set_cpu_online(smp_processor_id(), true);
 	lapic_online();
 	unlock_vector_lock();
+	if (local)
+		irq_unlock_sparse();
+#ifdef HAVE_X86_BOOT_DISCOVERY
+	if (local)
+		cpuhp_onekick_trace_starting(smp_processor_id());
+#endif
 	cpuhp_start_mark(sample, ST_VECTORS);
 	x86_platform.nmi_init();
 
@@ -794,6 +852,14 @@ bool __init x86_boot_can_pipeline(void)
 		!boot_cpu_has(X86_FEATURE_XENPV) && !cc_platform_has(CC_ATTR_GUEST_MEM_ENCRYPT) &&
 		x86_cpuinit.early_percpu_clock_init == x86_init_noop &&
 		x86_boot_has_parallel_senders();
+}
+
+bool __init x86_boot_can_onekick(void)
+{
+	/* No pairwise TSC calibration or unreviewed firmware/microcode rendezvous. */
+	return x86_boot_can_pubflow() && x86_boot_can_mix_threads() && x86_pmu_can_onekick() &&
+		!IS_ENABLED(CONFIG_PREEMPT_RT) && !boot_cpu_has(X86_FEATURE_TSC_ADJUST) &&
+		(tsc_clocksource_reliable || unsynchronized_tsc());
 }
 
 bool __init x86_boot_can_mix_threads(void)

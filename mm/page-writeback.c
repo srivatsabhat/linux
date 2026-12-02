@@ -2206,6 +2206,13 @@ void writeback_set_ratelimit(void)
 
 static int page_writeback_cpu_online(unsigned int cpu)
 {
+	static DEFINE_MUTEX(boot_ratelimit_mutex);
+
+	if (cpuhp_in_onekick(cpu)) {
+		guard(mutex)(&boot_ratelimit_mutex);
+		writeback_set_ratelimit();
+		return 0;
+	}
 	writeback_set_ratelimit();
 	return 0;
 }
