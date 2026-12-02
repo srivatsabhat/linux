@@ -1074,6 +1074,10 @@ Kernel parameters
 			a secondary SMT thread requires its own active primary.
 			The boot CPU waits for the selected set and handles
 			failures; runtime hotplug retains the normal protocol.
+			The x86 Hyper-V direct synthetic timer registers on the
+			target at its normal STARTING state; clockevents retains
+			its registration lock. A requested but ineligible path
+			logs the admission failure and falls back.
 			Requires ready=prep, pipeline, combined and pubflow.
 			Default: off.
 

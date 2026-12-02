@@ -854,12 +854,21 @@ bool __init x86_boot_can_pipeline(void)
 		x86_boot_has_parallel_senders();
 }
 
-bool __init x86_boot_can_onekick(void)
+const char *__init x86_boot_onekick_blocker(void)
 {
-	/* No pairwise TSC calibration or unreviewed firmware/microcode rendezvous. */
-	return x86_boot_can_pubflow() && x86_boot_can_mix_threads() && x86_pmu_can_onekick() &&
-		!IS_ENABLED(CONFIG_PREEMPT_RT) && !boot_cpu_has(X86_FEATURE_TSC_ADJUST) &&
-		(tsc_clocksource_reliable || unsynchronized_tsc());
+	if (!x86_boot_can_pubflow())
+		return "unsupported x86 publication path";
+	if (!x86_boot_can_mix_threads())
+		return "AP microcode loader active";
+	if (!x86_pmu_can_onekick())
+		return "shared AMD northbridge PMU constraints";
+	if (IS_ENABLED(CONFIG_PREEMPT_RT))
+		return "PREEMPT_RT";
+	if (boot_cpu_has(X86_FEATURE_TSC_ADJUST))
+		return "TSC_ADJUST";
+	if (!tsc_clocksource_reliable && !unsynchronized_tsc())
+		return "pairwise TSC synchronization required";
+	return NULL;
 }
 
 bool __init x86_boot_can_mix_threads(void)

@@ -26,6 +26,9 @@
 #include <clocksource/hyperv_timer.h>
 #include <hyperv/hvhdk.h>
 #include <asm/mshyperv.h>
+#ifdef CONFIG_X86_64
+#include <asm/boot-discovery.h>
+#endif
 
 static struct clock_event_device __percpu *hv_clock_event;
 /* Note: offset can hold negative values after hibernation. */
@@ -131,6 +134,9 @@ static int hv_stimer_init(unsigned int cpu)
 					HV_CLOCK_HZ,
 					HV_MIN_DELTA_TICKS,
 					HV_MAX_MAX_DELTA_TICKS);
+#ifdef HAVE_X86_BOOT_DISCOVERY
+	cpuhp_onekick_stimer_registered(cpu);
+#endif
 	return 0;
 }
 
@@ -150,6 +156,20 @@ int hv_stimer_cleanup(unsigned int cpu)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(hv_stimer_cleanup);
+
+#ifdef HAVE_X86_BOOT_DISCOVERY
+bool __init hv_stimer_can_onekick(int (*up)(unsigned int), int (*down)(unsigned int))
+{
+	/*
+	 * Only the x86 direct-vector path: each AP configures its own device.
+	 * clockevents_lock protects publication, tick selection and the released
+	 * list. Keep the complete callback IRQ-off, at its normal STARTING state.
+	 */
+	return up == hv_stimer_init && down == hv_stimer_cleanup && hv_clock_event &&
+		stimer0_irq < 0 && (ms_hyperv.features & HV_MSR_SYNTIMER_AVAILABLE) &&
+		(ms_hyperv.misc_features & HV_STIMER_DIRECT_MODE_AVAILABLE);
+}
+#endif
 
 /*
  * These placeholders are overridden by arch specific code on
