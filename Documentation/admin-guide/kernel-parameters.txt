@@ -1067,6 +1067,13 @@ Kernel parameters
 			STARTING prefixes and independent ONLINE callbacks across
 			targets, coalescing mask-wide updates. Default: disabled.
 
+	cpuhp.stageflow=	[X86-64,EARLY] With cpuhp.onekick=1, launch eligible
+			CPUs as private staging completes instead of walking a
+			batch in CPU order. Preparation may use any fully online
+			helper. Recheck completions after at most four posts.
+			The normal PREPARE callbacks and own-primary SMT rule
+			still apply. Default: off.
+
 	cpuhp.onekick=	[X86-64,EARLY] Boot eligible AMD guest CPUs from one native
 			start request. Each admitted target runs its STARTING
 			and ONLINE callbacks and records full activation itself.

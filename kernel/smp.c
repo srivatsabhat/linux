@@ -1256,6 +1256,11 @@ void __init smp_init(void)
 			pr_info("CPUHP SMP wall: clock=%s start_ns=%llu end_ns=%llu elapsed_ns=%llu\n",
 				boot_wall == BOOT_WALL_HV ? "hv-ref" : "test-mono",
 				start, end, end - start);
+		if (start && start <= idle && idle <= prepared && prepared <= brought &&
+		    brought <= end && row_pass.tail && !row_pass.bad)
+			pr_info("CPUHP SMP envelope: idle_ns=%llu threads_ns=%llu bringup_ns=%llu tail_ns=%llu cache_ns=%llu\n",
+				idle - start, prepared - idle, brought - prepared, end - brought,
+				row_pass.cache);
 		if (boot_pass.groups && !boot_pass.bad && start <= idle && idle <= prepared &&
 		    prepared <= brought && brought <= end)
 			pr_info("CPUHP SMP parts: idle_ns=%llu threads_ns=%llu bringup_ns=%llu cleanup_ns=%llu groups=%u native_ns=%llu publish_ns=%llu rows_ns=%llu\n",

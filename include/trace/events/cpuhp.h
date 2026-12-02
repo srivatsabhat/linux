@@ -83,6 +83,39 @@ TRACE_EVENT(cpuhp_onekick_step,
 		  __entry->enter, __entry->exit, __entry->result)
 );
 
+TRACE_EVENT(cpuhp_stageflow,
+	TP_PROTO(unsigned int cpu, unsigned int owner, unsigned int action, unsigned int seq),
+	TP_ARGS(cpu, owner, action, seq),
+	TP_STRUCT__entry(
+		__field(unsigned int, cpu)
+		__field(unsigned int, owner)
+		__field(unsigned int, action)
+		__field(unsigned int, seq)
+	),
+	TP_fast_assign(
+		__entry->cpu = cpu;
+		__entry->owner = owner;
+		__entry->action = action;
+		__entry->seq = seq;
+	),
+	TP_printk("target=%u owner=%u action=%u seq=%u", __entry->cpu, __entry->owner,
+		  __entry->action, __entry->seq)
+);
+
+TRACE_EVENT(cpuhp_stage_part,
+	TP_PROTO(unsigned int cpu, unsigned int boundary),
+	TP_ARGS(cpu, boundary),
+	TP_STRUCT__entry(
+		__field(unsigned int, cpu)
+		__field(unsigned int, boundary)
+	),
+	TP_fast_assign(
+		__entry->cpu = cpu;
+		__entry->boundary = boundary;
+	),
+	TP_printk("target=%u boundary=%u", __entry->cpu, __entry->boundary)
+);
+
 TRACE_EVENT(cpuhp_rowflow,
 	TP_PROTO(unsigned int group, unsigned int cpu, unsigned int op,
 		 unsigned int value, unsigned int seq),

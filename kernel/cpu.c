@@ -26,6 +26,7 @@
 #include <linux/gfp.h>
 #include <linux/suspend.h>
 #include <linux/lockdep.h>
+#include <linux/llist.h>
 #include <linux/tick.h>
 #include <linux/irq.h>
 #include <linux/nmi.h>
@@ -605,11 +606,20 @@ static atomic_t boot_callback_seq = ATOMIC_INIT(0);
 static atomic_t pub_seq = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(row_wait);
 
+struct stageflow {
+	struct llist_head ready;
+	/* Only the boot CPU assigns/releases staging slots and counts them. */
+	struct cpumask busy;
+	unsigned int posted, picked, remote, peak, max_posts;
+	atomic_t seq;
+};
+
 struct onekick_run {
 	struct cpumask eligible, full, blocked, batch;
 	struct cpumask caps, inputs, assists, mapped, enabled;
 	struct cpumask stimer_registered;
 	struct onekick_sample *samples;
+	struct stageflow *flow;
 	atomic_t outstanding;
 	unsigned int sent;
 	bool hv, stimer;
@@ -682,6 +692,7 @@ static void onekick_terminal(unsigned int cpu, struct cpuhp_cpu_state *st)
 	struct onekick_run *run = READ_ONCE(one_run);
 	unsigned int child = p->child;
 	int ret = st->result;
+	bool notify = !ret && (run->flow || child < nr_cpu_ids);
 
 	if (ret) {
 		/* The failing single-instance step did not commit. Leave rollback to the BP. */
@@ -719,7 +730,7 @@ static void onekick_terminal(unsigned int cpu, struct cpuhp_cpu_state *st)
 			cpumask_set_cpu(child, &run->eligible);
 		}
 	}
-	if (atomic_dec_and_test(&run->outstanding) || (!ret && child < nr_cpu_ids))
+	if (atomic_dec_and_test(&run->outstanding) || notify)
 		wake_up(&onekick_wait);
 }
 
@@ -2594,6 +2605,14 @@ static int __init parse_onekick(char *arg)
 }
 early_param("cpuhp.onekick", parse_onekick);
 
+static bool stageflow_requested __initdata;
+
+static int __init parse_stageflow(char *arg)
+{
+	return arg ? kstrtobool(arg, &stageflow_requested) : -EINVAL;
+}
+early_param("cpuhp.stageflow", parse_stageflow);
+
 #ifdef CONFIG_PROVE_LOCKING
 static unsigned int one_fail_cpu __initdata = UINT_MAX;
 
@@ -2637,12 +2656,14 @@ struct boot_rb_shape {
 
 struct boot_stage {
 	struct work_struct work;
+	struct llist_node ready;
+	struct stageflow *flow;
 	struct boot_prep_assets assets;
 	struct x86_pub_target *pub;
 	const struct boot_rb_shape *rings;
 	unsigned int nr_rings, cpu, owner, helper_group, useful_seq;
 	unsigned int *terminal;
-	bool queued, useful, before_terminal;
+	bool queued, useful, before_terminal, misplaced;
 };
 
 struct boot_stage_stats {
@@ -2822,6 +2843,14 @@ static struct boot_rb_shape *__init boot_ring_shapes(unsigned int *nr)
 #endif
 }
 
+enum stageflow_action { STAGE_POST = 1, STAGE_READY, STAGE_TAKE };
+
+static void __init stageflow_event(struct boot_stage *s, enum stageflow_action action)
+{
+	if (trace_cpuhp_stageflow_enabled())
+		trace_cpuhp_stageflow(s->cpu, s->owner, action, atomic_inc_return(&s->flow->seq));
+}
+
 static void __init boot_stage_work(struct work_struct *work)
 {
 	struct boot_stage *s = container_of(work, struct boot_stage, work);
@@ -2830,20 +2859,28 @@ static void __init boot_stage_work(struct work_struct *work)
 
 	/* No published target state or startup hook is owned by this work. */
 	migrate_disable();
-	if (raw_smp_processor_id() != s->owner)
+	if (raw_smp_processor_id() != s->owner) {
+		s->misplaced = true;
 		goto out;
+	}
 	trace_cpuhp_ready_stage(cpu, true, 0, 0, 0, 0);
+	trace_cpuhp_stage_part(cpu, 0);
 	smpboot_prefetch_cpu(cpu, a);
+	trace_cpuhp_stage_part(cpu, 1);
 	wq_prefetch_cpu(cpu, a);
+	trace_cpuhp_stage_part(cpu, 2);
 	smpcfd_prefetch_cpu(cpu, a);
+	trace_cpuhp_stage_part(cpu, 3);
 #ifdef CONFIG_HYPERV
 	if (s->pub)
 		x86_hv_pub_prepare(s->pub);
 #endif
+	trace_cpuhp_stage_part(cpu, 4);
 #ifdef CONFIG_RING_BUFFER
 	for (unsigned int i = 0; i < s->nr_rings; i++)
 		trace_rb_prefetch_cpu(cpu, s->rings[i].node, s->rings[i].pages, a);
 #endif
+	trace_cpuhp_stage_part(cpu, 5);
 	trace_cpuhp_ready_stage(cpu, false, a->nthreads, a->nbuffers, a->nworkers, a->ncsd);
 	if (s->helper_group && (a->nthreads || a->nbuffers || a->nworkers || a->ncsd)) {
 		s->useful = true;
@@ -2852,6 +2889,12 @@ static void __init boot_stage_work(struct work_struct *work)
 		s->before_terminal = !smp_load_acquire(s->terminal);
 	}
 out:
+	if (s->flow) {
+		stageflow_event(s, STAGE_READY);
+		/* Publish all private assets. No worker access to s after insertion. */
+		if (llist_add(&s->ready, &s->flow->ready))
+			wake_up(&onekick_wait);
+	}
 	migrate_enable();
 }
 
@@ -4120,10 +4163,16 @@ static void __init onekick_launch(struct boot_ready *ctx, struct onekick_run *ru
 	struct x86_pub_target *p = &ctx->pub[cpu];
 	int ret;
 
-	if (s->queued)
-		flush_work(&s->work);
-	else
-		boot_stage_work(&s->work);
+	if (!s->flow) {
+		if (s->queued)
+			flush_work(&s->work);
+		else
+			boot_stage_work(&s->work);
+	} else if (s->misplaced) {
+		/* Nothing was prepared or sent; leave this target for inspection. */
+		st->result = -EXDEV;
+		return;
+	}
 	WRITE_ONCE(st->boot_assets, &s->assets);
 	WRITE_ONCE(st->cohort, true);
 	ret = cpu_up_cpuslocked(cpu, 0, CPUHP_BP_KICK_AP - 1);
@@ -4172,12 +4221,94 @@ static void __init onekick_launch(struct boot_ready *ctx, struct onekick_run *ru
 	}
 }
 
+static void __init stageflow_dispatch(struct boot_ready *ctx, struct onekick_run *run,
+				      const struct cpumask *intended)
+{
+	struct stageflow *f = run->flow;
+	unsigned int bp = get_boot_cpu_id(), cursor = bp;
+	struct llist_node *next = NULL;
+
+	for (;;) {
+		unsigned int picks, posts;
+
+		/* Drain a slice of the completion stream, not the next logical CPU. */
+		for (picks = 0; picks < BOOT_READY_BURST; picks++) {
+			struct boot_stage *s;
+
+			if (!next) {
+				next = llist_reverse_order(llist_del_all(&f->ready));
+				if (!next)
+					break;
+			}
+			s = llist_entry(next, struct boot_stage, ready);
+			next = next->next;
+			stageflow_event(s, STAGE_TAKE);
+			onekick_launch(ctx, run, s->cpu);
+			cpumask_clear_cpu(s->owner, &f->busy);
+			f->picked++;
+		}
+
+		/* Recheck after four posts; each full CPU can have a stage in flight. */
+		for (posts = 0; posts < BOOT_READY_BURST; posts++) {
+			struct boot_stage *s;
+			unsigned int cpu, owner;
+
+			cpu = cpumask_first(&run->eligible);
+			if (cpu >= nr_cpu_ids)
+				break;
+			cpumask_andnot(&run->batch, &run->full, &f->busy);
+			owner = cpumask_next_wrap(cursor, &run->batch);
+			if (owner >= nr_cpu_ids)
+				break;
+			/* Pairs with the primary's release of sibling eligibility. */
+			if (WARN_ON_ONCE(!cpumask_test_and_clear_cpu(cpu, &run->eligible)))
+				break;
+			cursor = owner;
+			cpumask_set_cpu(owner, &f->busy);
+			s = &ctx->stages[cpu];
+			boot_stage_init(ctx, s, cpu, owner);
+			s->flow = f;
+			f->posted++;
+			f->peak = max(f->peak, f->posted - f->picked);
+			f->remote += owner != bp;
+			stageflow_event(s, STAGE_POST);
+			boot_stage_queue(ctx, s);
+		}
+		f->max_posts = max(f->max_posts, posts);
+		if (posts || picks)
+			continue;
+		if (f->picked == f->posted && !atomic_read_acquire(&run->outstanding) &&
+		    cpumask_empty(&run->eligible))
+			break;
+		if (!wait_event_timeout(onekick_wait,
+					!llist_empty(&f->ready) ||
+					(!cpumask_empty(&run->eligible) &&
+					 !cpumask_subset(&run->full, &f->busy)) ||
+					(f->picked == f->posted &&
+					 !atomic_read_acquire(&run->outstanding)), 10 * HZ)) {
+			/* A slow, sleepable allocator was not a fatal timeout in batch mode. */
+			if (f->picked != f->posted) {
+				pr_info_ratelimited("CPUHP stageflow: waiting for %u private stages\n",
+						    f->posted - f->picked);
+				continue;
+			}
+			cpumask_andnot(&run->batch, intended, &run->full);
+			panic("CPUHP stageflow: unresolved CPUs %*pbl; refusing unsafe retry",
+			      cpumask_pr_args(&run->batch));
+		}
+	}
+}
+
 static void __init onekick_epoch(struct boot_ready *ctx, struct onekick_run *run,
 				 const struct cpumask *intended)
 {
 	unsigned int bp = get_boot_cpu_id(), cpu, width, owner = bp;
 
 	ctx->stage_rings = boot_ring_shapes(&ctx->nr_rings);
+	if (run->flow) {
+		stageflow_dispatch(ctx, run, intended);
+		goto drain;
+	}
 	for (;;) {
 		if (cpumask_empty(&run->eligible)) {
 			/* The final decrement publishes each target's terminal status. */
@@ -4210,6 +4341,7 @@ static void __init onekick_epoch(struct boot_ready *ctx, struct onekick_run *run
 		for_each_cpu(cpu, &run->batch)
 			onekick_launch(ctx, run, cpu);
 	}
+drain:
 	/* Worker callbacks may be returning, but no new requests can appear. */
 	flush_workqueue(ctx->send_wq);
 	kfree(ctx->stage_rings);
@@ -4243,6 +4375,13 @@ static bool __init onekick_boot(struct boot_ready *ctx, unsigned int max_cpus)
 	run = kzalloc_obj(*run);
 	if (!run)
 		return onekick_decline("run allocation failed");
+	if (stageflow_requested) {
+		run->flow = kzalloc_obj(*run->flow);
+		if (!run->flow) {
+			onekick_decline("rolling staging allocation failed");
+			goto free;
+		}
+	}
 	if (trace_cpuhp_onekick_enabled() && trace_cpuhp_onekick_step_enabled()) {
 		run->samples = kvcalloc(nr_cpu_ids, sizeof(*run->samples), GFP_KERNEL);
 		if (!run->samples) {
@@ -4347,12 +4486,19 @@ finish:
 		cpumask_weight(&run->enabled));
 	pr_info("CPUHP onekick stimer: admitted=%u registered=%u\n",
 		run->stimer, cpumask_weight(&run->stimer_registered));
+	if (run->flow) {
+		struct stageflow *f = run->flow;
+
+		pr_info("CPUHP stageflow: posted=%u picked=%u remote=%u peak=%u max_posts=%u\n",
+			f->posted, f->picked, f->remote, f->peak, f->max_posts);
+	}
 	WRITE_ONCE(one_run, NULL);
 	handled = true;
 unlock:
 	cpus_write_unlock();
 	cpu_maps_update_done();
 free:
+	kfree(run->flow);
 	kvfree(run->samples);
 	kfree(run);
 	return handled;
