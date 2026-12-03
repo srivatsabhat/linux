@@ -30,6 +30,7 @@
 #include <linux/sched/isolation.h>
 #include <trace/events/sched.h>
 
+#include "boot-kthread.h"
 
 static DEFINE_SPINLOCK(kthread_create_lock);
 static LIST_HEAD(kthread_create_list);
@@ -45,6 +46,7 @@ struct kthread_create_info
 	int (*threadfn)(void *data);
 	void *data;
 	int node;
+	struct boot_kthread_key boot_key;
 
 	/* Result passed back to kthread_create() from kthreadd. */
 	struct task_struct *result;
@@ -388,6 +390,7 @@ static int kthread(void *_create)
 	struct kthread *self;
 	int ret;
 
+	boot_kthread_mark(&create->boot_key, BKT_CHILD, task_pid_nr(current), 0);
 	self = to_kthread(current);
 
 	/* Release the structure when caller killed by a fatal signal. */
@@ -450,6 +453,8 @@ int tsk_fork_get_node(struct task_struct *tsk)
 
 static void create_kthread(struct kthread_create_info *create)
 {
+	/* The child can finish with create before kernel_thread() returns. */
+	struct boot_kthread_key key = create->boot_key;
 	int pid;
 
 #ifdef CONFIG_NUMA
@@ -458,6 +463,7 @@ static void create_kthread(struct kthread_create_info *create)
 	/* We want our own signal handler (we take no signals by default). */
 	pid = kernel_thread(kthread, create, create->full_name,
 			    CLONE_FS | CLONE_FILES | SIGCHLD);
+	boot_kthread_mark(&key, BKT_CLONED, max(pid, 0), min(pid, 0));
 	if (pid < 0) {
 		/* Release the structure when caller killed by a fatal signal. */
 		struct completion *done = xchg(&create->done, NULL);
@@ -476,7 +482,8 @@ static __printf(4, 0)
 struct task_struct *__kthread_create_on_node(int (*threadfn)(void *data),
 						    void *data, int node,
 						    const char namefmt[],
-						    va_list args)
+						    va_list args,
+						    const struct boot_kthread_key *key)
 {
 	DECLARE_COMPLETION_ONSTACK(done);
 	struct task_struct *task;
@@ -488,6 +495,7 @@ struct task_struct *__kthread_create_on_node(int (*threadfn)(void *data),
 	create->data = data;
 	create->node = node;
 	create->done = &done;
+	create->boot_key = key ? *key : (struct boot_kthread_key){};
 	create->full_name = kvasprintf(GFP_KERNEL, namefmt, args);
 	if (!create->full_name) {
 		task = ERR_PTR(-ENOMEM);
@@ -496,6 +504,7 @@ struct task_struct *__kthread_create_on_node(int (*threadfn)(void *data),
 
 	spin_lock(&kthread_create_lock);
 	list_add_tail(&create->list, &kthread_create_list);
+	boot_kthread_mark(key, BKT_ENQUEUE, 0, 0);
 	spin_unlock(&kthread_create_lock);
 
 	wake_up_process(kthreadd_task);
@@ -556,12 +565,28 @@ struct task_struct *kthread_create_on_node(int (*threadfn)(void *data),
 	va_list args;
 
 	va_start(args, namefmt);
-	task = __kthread_create_on_node(threadfn, data, node, namefmt, args);
+	task = __kthread_create_on_node(threadfn, data, node, namefmt, args, NULL);
 	va_end(args);
 
 	return task;
 }
 EXPORT_SYMBOL(kthread_create_on_node);
+
+struct task_struct *boot_kthread_create_on_node(const struct boot_kthread_key *key,
+						int (*fn)(void *), void *data, int node,
+						const char namefmt[], ...)
+{
+	struct task_struct *p;
+	va_list args;
+
+	va_start(args, namefmt);
+	p = __kthread_create_on_node(fn, data, node, namefmt, args, key);
+	va_end(args);
+	if (key)
+		boot_kthread_mark(key, BKT_CREATED, IS_ERR(p) ? 0 : task_pid_nr(p),
+				  PTR_ERR_OR_ZERO(p));
+	return p;
+}
 
 static bool __kthread_bind_mask(struct task_struct *p, const struct cpumask *mask,
 				unsigned int state)
@@ -584,11 +609,21 @@ static void __kthread_bind(struct task_struct *p, unsigned int cpu, unsigned int
 	__kthread_bind_mask(p, cpumask_of(cpu), state);
 }
 
-void kthread_bind_mask(struct task_struct *p, const struct cpumask *mask)
+void boot_kthread_bind_mask(struct task_struct *p, const struct cpumask *mask,
+			    const struct boot_kthread_key *key)
 {
 	struct kthread *kthread = to_kthread(p);
-	__kthread_bind_mask(p, mask, TASK_UNINTERRUPTIBLE);
+	bool bound;
+
+	boot_kthread_mark(key, BKT_BIND_BEGIN, task_pid_nr(p), 0);
+	bound = __kthread_bind_mask(p, mask, TASK_UNINTERRUPTIBLE);
 	WARN_ON_ONCE(kthread->started);
+	boot_kthread_mark(key, BKT_BIND_END, task_pid_nr(p), bound ? 0 : -EBUSY);
+}
+
+void kthread_bind_mask(struct task_struct *p, const struct cpumask *mask)
+{
+	boot_kthread_bind_mask(p, mask, NULL);
 }
 
 /**
@@ -608,6 +643,21 @@ void kthread_bind(struct task_struct *p, unsigned int cpu)
 }
 EXPORT_SYMBOL(kthread_bind);
 
+struct task_struct *boot_kthread_create_on_cpu(const struct boot_kthread_key *key,
+					       int (*fn)(void *), void *data,
+					       unsigned int cpu, const char namefmt[])
+{
+	struct task_struct *p;
+
+	p = boot_kthread_create_on_node(key, fn, data, cpu_to_node(cpu), namefmt, cpu);
+	if (IS_ERR(p))
+		return p;
+	boot_kthread_bind_mask(p, cpumask_of(cpu), key);
+	/* CPU hotplug needs to bind again when unparking the thread. */
+	to_kthread(p)->cpu = cpu;
+	return p;
+}
+
 /**
  * kthread_create_on_cpu - Create a cpu bound kthread
  * @threadfn: the function to run until signal_pending(current).
@@ -622,16 +672,7 @@ struct task_struct *kthread_create_on_cpu(int (*threadfn)(void *data),
 					  void *data, unsigned int cpu,
 					  const char *namefmt)
 {
-	struct task_struct *p;
-
-	p = kthread_create_on_node(threadfn, data, cpu_to_node(cpu), namefmt,
-				   cpu);
-	if (IS_ERR(p))
-		return p;
-	kthread_bind(p, cpu);
-	/* CPU hotplug need to bind once again when unparking the thread. */
-	to_kthread(p)->cpu = cpu;
-	return p;
+	return boot_kthread_create_on_cpu(NULL, threadfn, data, cpu, namefmt);
 }
 EXPORT_SYMBOL(kthread_create_on_cpu);
 
@@ -835,6 +876,7 @@ int kthreadd(void *unused)
 			create = list_entry(kthread_create_list.next,
 					    struct kthread_create_info, list);
 			list_del_init(&create->list);
+			boot_kthread_mark(&create->boot_key, BKT_DEQUEUE, 0, 0);
 			spin_unlock(&kthread_create_lock);
 
 			create_kthread(create);
@@ -1082,7 +1124,7 @@ __kthread_create_worker_on_node(unsigned int flags, int node,
 	kthread_init_worker(worker);
 
 	task = __kthread_create_on_node(kthread_worker_fn, worker,
-					node, namefmt, args);
+					node, namefmt, args, NULL);
 	if (IS_ERR(task))
 		goto fail_task;
 

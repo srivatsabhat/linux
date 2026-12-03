@@ -57,6 +57,7 @@
 #include <linux/delay.h>
 #include <linux/irq_work.h>
 
+#include "boot-kthread.h"
 #include "boot-prep.h"
 #include <trace/events/cpuhp.h>
 #include "workqueue_internal.h"
@@ -2876,7 +2877,8 @@ static int format_worker_id(char *buf, size_t size, struct worker *worker,
 }
 
 /* The new task must not be woken until the worker has been attached. */
-static struct worker *alloc_pool_worker(struct worker_pool *pool, int id, bool quiet)
+static struct worker *alloc_pool_worker(struct worker_pool *pool, int id, bool quiet,
+					const struct boot_kthread_key *key)
 {
 	struct worker *worker;
 
@@ -2893,8 +2895,8 @@ static struct worker *alloc_pool_worker(struct worker_pool *pool, int id, bool q
 		char id_buf[WORKER_ID_LEN];
 
 		format_worker_id(id_buf, sizeof(id_buf), worker, pool);
-		worker->task = kthread_create_on_node(worker_thread, worker,
-						      pool->node, "%s", id_buf);
+		worker->task = boot_kthread_create_on_node(key, worker_thread, worker,
+							   pool->node, "%s", id_buf);
 		if (IS_ERR(worker->task)) {
 			if (!quiet && PTR_ERR(worker->task) == -EINTR) {
 				pr_err("workqueue: Interrupted when creating a worker thread \"%s\"\n",
@@ -2910,11 +2912,12 @@ static struct worker *alloc_pool_worker(struct worker_pool *pool, int id, bool q
 	return worker;
 }
 
-static void attach_and_start_worker(struct worker_pool *pool, struct worker *worker)
+static void attach_and_start_worker(struct worker_pool *pool, struct worker *worker,
+				    const struct boot_kthread_key *key)
 {
 	if (worker->task) {
 		set_user_nice(worker->task, pool->attrs->nice);
-		kthread_bind_mask(worker->task, pool_allowed_cpus(pool));
+		boot_kthread_bind_mask(worker->task, pool_allowed_cpus(pool), key);
 	}
 
 	/* successful, attach the worker to the pool */
@@ -2962,9 +2965,9 @@ static struct worker *create_worker(struct worker_pool *pool)
 		return NULL;
 	}
 
-	worker = alloc_pool_worker(pool, id, false);
+	worker = alloc_pool_worker(pool, id, false, NULL);
 	if (worker)
-		attach_and_start_worker(pool, worker);
+		attach_and_start_worker(pool, worker, NULL);
 	else
 		ida_free(&pool->worker_ida, id);
 	return worker;
@@ -6961,6 +6964,13 @@ static void restore_unbound_workers_cpumask(struct worker_pool *pool, int cpu)
 		WARN_ON_ONCE(set_cpus_allowed_ptr(worker->task, &cpumask) < 0);
 }
 
+static struct boot_kthread_key wq_boot_key(struct worker_pool *pool)
+{
+	return (struct boot_kthread_key) {
+		.target = pool->cpu, .kind = BKT_WORKQUEUE, .slot = pool->attrs->nice < 0 ? 2 : 1,
+	};
+}
+
 #ifdef HAVE_CPUHP_BOOT_PREFETCH
 static bool __init wq_boot_needs_first_worker(struct worker_pool *pool)
 {
@@ -6979,6 +6989,7 @@ void __init wq_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a)
 
 	/* Only the permanent, threaded pools for this offline CPU. */
 	for_each_cpu_worker_pool(pool, cpu) {
+		struct boot_kthread_key key = wq_boot_key(pool);
 		struct worker *worker;
 
 		if (!wq_boot_needs_first_worker(pool) || ida_exists(&pool->worker_ida, 0))
@@ -6987,7 +6998,7 @@ void __init wq_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a)
 		 * Name the first worker, but don't reserve its ID or touch
 		 * the pool. PREPARE will check that ID 0 is still available.
 		 */
-		worker = alloc_pool_worker(pool, 0, true);
+		worker = alloc_pool_worker(pool, 0, true, a->trace_kthreads ? &key : NULL);
 		if (!worker)
 			continue;
 		worker->pool = pool;	/* private lookup key, not attached */
@@ -7016,6 +7027,7 @@ void __init wq_discard_prefetch(struct boot_prep_assets *a)
 
 static bool wq_start_prefetched_worker(struct boot_prep_assets *a, struct worker_pool *pool)
 {
+	struct boot_kthread_key key = wq_boot_key(pool);
 	struct worker *worker;
 
 	list_for_each_entry(worker, &a->workers, node) {
@@ -7024,7 +7036,7 @@ static bool wq_start_prefetched_worker(struct boot_prep_assets *a, struct worker
 		if (ida_alloc_max(&pool->worker_ida, 0, GFP_KERNEL) < 0)
 			break;
 		list_del_init(&worker->node);
-		attach_and_start_worker(pool, worker);
+		attach_and_start_worker(pool, worker, a->trace_kthreads ? &key : NULL);
 		return true;
 	}
 	return false;

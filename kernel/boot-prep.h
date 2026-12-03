@@ -14,6 +14,7 @@ struct boot_prep_assets {
 	struct list_head workers;
 	void __percpu *csd;
 	unsigned int nthreads, nbuffers, nworkers, ncsd;
+	bool trace_kthreads;
 };
 
 #if defined(CONFIG_HOTPLUG_PARALLEL) && defined(CONFIG_X86_64) && \

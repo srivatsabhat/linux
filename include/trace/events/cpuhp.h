@@ -84,6 +84,31 @@ TRACE_EVENT(cpuhp_onekick_step,
 		  __entry->enter, __entry->exit, __entry->result)
 );
 
+TRACE_EVENT(cpuhp_kthread,
+	TP_PROTO(unsigned int target, unsigned int kind, unsigned int slot,
+		 unsigned int edge, int child, int result),
+	TP_ARGS(target, kind, slot, edge, child, result),
+	TP_STRUCT__entry(
+		__field(unsigned int, target)
+		__field(unsigned int, kind)
+		__field(unsigned int, slot)
+		__field(unsigned int, edge)
+		__field(int, child)
+		__field(int, result)
+	),
+	TP_fast_assign(
+		__entry->target = target;
+		__entry->kind = kind;
+		__entry->slot = slot;
+		__entry->edge = edge;
+		__entry->child = child;
+		__entry->result = result;
+	),
+	TP_printk("target=%u kind=%u slot=%u edge=%u child=%d result=%d",
+		  __entry->target, __entry->kind, __entry->slot, __entry->edge,
+		  __entry->child, __entry->result)
+);
+
 TRACE_EVENT(cpuhp_prep_link,
 	TP_PROTO(unsigned int cpu, unsigned int owner, unsigned int edge, unsigned int seq),
 	TP_ARGS(cpu, owner, edge, seq),

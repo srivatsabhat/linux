@@ -4499,6 +4499,7 @@ static void __init onekick_epoch(struct boot_ready *ctx, struct onekick_run *run
 			owner = cpumask_next_wrap(owner, &run->full);
 			boot_stage_init(ctx, &ctx->stages[cpu], cpu, owner);
 			ctx->stages[cpu].ctrl = prep;
+			ctx->stages[cpu].assets.trace_kthreads = trace_cpuhp_kthread_enabled();
 			if (owner != bp)
 				boot_stage_queue(ctx, &ctx->stages[cpu]);
 			cpumask_set_cpu(cpu, &run->batch);

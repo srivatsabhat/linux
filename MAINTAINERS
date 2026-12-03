@@ -6817,6 +6817,7 @@ F:	include/linux/cpuhotplug.h
 F:	include/linux/cpuhp-start-timing.h
 F:	include/linux/cpuhplock.h
 F:	include/linux/smpboot.h
+F:	kernel/boot-kthread.h
 F:	kernel/boot-prep.h
 F:	kernel/cpu.c
 F:	kernel/smpboot.*

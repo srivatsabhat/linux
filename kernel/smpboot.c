@@ -13,9 +13,11 @@
 #include <linux/sched/task.h>
 #include <linux/export.h>
 #include <linux/percpu.h>
+#include <linux/pid.h>
 #include <linux/kthread.h>
 #include <linux/smpboot.h>
 
+#include "boot-kthread.h"
 #include "boot-prep.h"
 #include "smpboot.h"
 
@@ -195,7 +197,8 @@ static void smpboot_stop_unpublished(struct task_struct *tsk)
 }
 
 static struct task_struct *
-smpboot_alloc_thread(struct smp_hotplug_thread *ht, unsigned int cpu)
+smpboot_alloc_thread(struct smp_hotplug_thread *ht, unsigned int cpu,
+		     const struct boot_kthread_key *key)
 {
 	struct smpboot_thread_data *td;
 	struct task_struct *tsk;
@@ -207,8 +210,7 @@ smpboot_alloc_thread(struct smp_hotplug_thread *ht, unsigned int cpu)
 	td->cpu = cpu;
 	td->ht = ht;
 
-	tsk = kthread_create_on_cpu(smpboot_thread_fn, td, cpu,
-				    ht->thread_comm);
+	tsk = boot_kthread_create_on_cpu(key, smpboot_thread_fn, td, cpu, ht->thread_comm);
 	if (IS_ERR(tsk)) {
 		kfree(td);
 		return tsk;
@@ -219,7 +221,9 @@ smpboot_alloc_thread(struct smp_hotplug_thread *ht, unsigned int cpu)
 	 * when it is available.
 	 */
 	get_task_struct(tsk);
+	boot_kthread_mark(key, BKT_PARK_BEGIN, task_pid_nr(tsk), 0);
 	ret = kthread_park(tsk);
+	boot_kthread_mark(key, BKT_PARK_END, task_pid_nr(tsk), ret);
 	if (ret) {
 		smpboot_stop_unpublished(tsk);
 		return ERR_PTR(ret);
@@ -236,6 +240,7 @@ struct smpboot_prefetch {
 #ifdef HAVE_CPUHP_BOOT_PREFETCH
 void __init smpboot_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a)
 {
+	struct boot_kthread_key key = { .target = cpu, .kind = BKT_SMPBOOT };
 	struct smpboot_prefetch *p, *next;
 	struct smp_hotplug_thread *ht;
 	LIST_HEAD(todo);
@@ -259,7 +264,8 @@ void __init smpboot_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a)
 	}
 
 	list_for_each_entry_safe(p, next, &todo, list) {
-		p->tsk = smpboot_alloc_thread(p->ht, cpu);
+		key.slot++;
+		p->tsk = smpboot_alloc_thread(p->ht, cpu, a->trace_kthreads ? &key : NULL);
 		if (IS_ERR(p->tsk)) {
 			list_del(&p->list);
 			kfree(p);
@@ -310,7 +316,7 @@ __smpboot_create_thread(struct smp_hotplug_thread *ht, unsigned int cpu,
 
 	tsk = a ? smpboot_take_prefetch(a, ht) : NULL;
 	if (!tsk) {
-		tsk = smpboot_alloc_thread(ht, cpu);
+		tsk = smpboot_alloc_thread(ht, cpu, NULL);
 		if (IS_ERR(tsk))
 			return PTR_ERR(tsk);
 	}
