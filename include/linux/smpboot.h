@@ -27,6 +27,7 @@ struct smpboot_thread_data;
  * @unpark:		Optional unpark function, called when the thread is
  *			unparked (cpu online)
  * @selfparking:	Thread is not parked by the park function.
+ * @helper_create:	The create hook may run on a boot preparation helper.
  * @thread_comm:	The base name of the thread
  * @cpumask:		Optional CPU mask, valid and unchanged until unregister.
  *			Defaults to cpu_possible_mask. Descriptors sharing
@@ -43,6 +44,7 @@ struct smp_hotplug_thread {
 	void				(*park)(unsigned int cpu);
 	void				(*unpark)(unsigned int cpu);
 	bool				selfparking;
+	bool				helper_create;
 	const char			*thread_comm;
 	const struct cpumask		*cpumask;
 };

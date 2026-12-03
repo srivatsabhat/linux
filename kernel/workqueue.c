@@ -58,6 +58,7 @@
 #include <linux/irq_work.h>
 
 #include "boot-prep.h"
+#include <trace/events/cpuhp.h>
 #include "workqueue_internal.h"
 
 enum worker_pool_flags {
@@ -7033,16 +7034,21 @@ int workqueue_prepare_cpu(unsigned int cpu)
 {
 	struct boot_prep_assets *a = cpuhp_boot_assets(cpu);
 	struct worker_pool *pool;
+	int ret = 0;
 
+	trace_cpuhp_prep_cost(cpu, 1, true);
 	for_each_cpu_worker_pool(pool, cpu) {
 		if (pool->nr_workers)
 			continue;
 		if (a && wq_start_prefetched_worker(a, pool))
 			continue;
-		if (!create_worker(pool))
-			return -ENOMEM;
+		if (!create_worker(pool)) {
+			ret = -ENOMEM;
+			break;
+		}
 	}
-	return 0;
+	trace_cpuhp_prep_cost(cpu, 1, false);
+	return ret;
 }
 
 int workqueue_online_cpu(unsigned int cpu)

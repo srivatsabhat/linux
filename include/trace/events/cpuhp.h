@@ -4,6 +4,7 @@
 
 #ifndef _TRACE_CPUHP_H
 #include <linux/cpuhp-start-timing.h>
+#include <linux/cpuhotplug.h>
 #include <linux/types.h>
 
 enum cpuhp_finish_edge {
@@ -81,6 +82,64 @@ TRACE_EVENT(cpuhp_onekick_step,
 	TP_printk("target=%u actor=%u step=%u cb=%ps enter=%u exit=%u result=%d",
 		  __entry->cpu, __entry->actor, __entry->step, __entry->cb,
 		  __entry->enter, __entry->exit, __entry->result)
+);
+
+TRACE_EVENT(cpuhp_prep_link,
+	TP_PROTO(unsigned int cpu, unsigned int owner, unsigned int edge, unsigned int seq),
+	TP_ARGS(cpu, owner, edge, seq),
+	TP_STRUCT__entry(
+		__field(unsigned int, cpu)
+		__field(unsigned int, owner)
+		__field(unsigned int, edge)
+		__field(unsigned int, seq)
+	),
+	TP_fast_assign(
+		__entry->cpu = cpu;
+		__entry->owner = owner;
+		__entry->edge = edge;
+		__entry->seq = seq;
+	),
+	TP_printk("target=%u owner=%u edge=%u seq=%u", __entry->cpu, __entry->owner,
+		  __entry->edge, __entry->seq)
+);
+
+TRACE_EVENT(cpuhp_ctrlprep,
+	TP_PROTO(unsigned int cpu, unsigned int owner, unsigned int edge, int ret,
+		 unsigned int seq),
+	TP_ARGS(cpu, owner, edge, ret, seq),
+	TP_STRUCT__entry(
+		__field(unsigned int, cpu)
+		__field(unsigned int, owner)
+		__field(unsigned int, edge)
+		__field(int, ret)
+		__field(unsigned int, seq)
+	),
+	TP_fast_assign(
+		__entry->cpu = cpu;
+		__entry->owner = owner;
+		__entry->edge = edge;
+		__entry->ret = ret;
+		__entry->seq = seq;
+	),
+	TP_printk("target=%u owner=%u edge=%u result=%d seq=%u", __entry->cpu,
+		  __entry->owner, __entry->edge, __entry->ret, __entry->seq)
+);
+
+TRACE_EVENT_CONDITION(cpuhp_prep_cost,
+	TP_PROTO(unsigned int cpu, unsigned int part, bool enter),
+	TP_ARGS(cpu, part, enter),
+	TP_CONDITION(cpuhp_in_boot_cohort(cpu)),
+	TP_STRUCT__entry(
+		__field(unsigned int, cpu)
+		__field(unsigned int, part)
+		__field(bool, enter)
+	),
+	TP_fast_assign(
+		__entry->cpu = cpu;
+		__entry->part = part;
+		__entry->enter = enter;
+	),
+	TP_printk("target=%u part=%u enter=%u", __entry->cpu, __entry->part, __entry->enter)
 );
 
 TRACE_EVENT(cpuhp_stageflow,

@@ -560,6 +560,7 @@ static struct smp_hotplug_thread cpu_stop_threads = {
 	.thread_fn		= cpu_stopper_thread,
 	.thread_comm		= "migration/%u",
 	.create			= cpu_stop_create,
+	.helper_create		= true,
 	.park			= cpu_stop_park,
 	.selfparking		= true,
 };

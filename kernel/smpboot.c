@@ -78,6 +78,21 @@ void __init idle_threads_init(void)
 static LIST_HEAD(hotplug_threads);
 static DEFINE_MUTEX(smpboot_threads_lock);
 
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+bool __init smpboot_ctrlprep_supported(void)
+{
+	struct smp_hotplug_thread *ht;
+
+	lockdep_assert_cpus_held();
+	guard(mutex)(&smpboot_threads_lock);
+	list_for_each_entry(ht, &hotplug_threads, list) {
+		if (ht->create && !ht->helper_create)
+			return false;
+	}
+	return true;
+}
+#endif
+
 struct smpboot_thread_data {
 	unsigned int			cpu;
 	unsigned int			status;

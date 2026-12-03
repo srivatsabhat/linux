@@ -599,6 +599,7 @@ struct trace_buffer {
 	bool				time_stamp_abs;
 #ifdef HAVE_CPUHP_BOOT_PREFETCH
 	bool				boot_order_changed;
+	struct mutex		boot_prep_mutex;
 #endif
 
 	unsigned long			range_addr_start;
@@ -2826,6 +2827,9 @@ static struct trace_buffer *alloc_buffer(unsigned long size, unsigned flags,
 	buffer->clock = trace_clock_local;
 	buffer->reader_lock_key = key;
 	mutex_init(&buffer->mutex);
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+	mutex_init(&buffer->boot_prep_mutex);
+#endif
 
 	init_irq_work(&buffer->irq_work.work, rb_wake_up_waiters);
 	init_waitqueue_head(&buffer->irq_work.waiters);
@@ -8220,9 +8224,8 @@ static bool rb_use_prefetch(struct trace_buffer *buffer, unsigned int cpu)
  * If we were to free the buffer, then the user would lose any trace that was in
  * the buffer.
  */
-int trace_rb_cpu_prepare(unsigned int cpu, struct hlist_node *node)
+static int rb_prepare_cpu(struct trace_buffer *buffer, unsigned int cpu)
 {
-	struct trace_buffer *buffer = container_of(node, struct trace_buffer, node);
 	unsigned long nr_pages;
 
 	if (cpumask_test_cpu(cpu, buffer->cpumask))
@@ -8242,6 +8245,20 @@ int trace_rb_cpu_prepare(unsigned int cpu, struct hlist_node *node)
 	}
 	rb_enable_cpu_buffer(buffer, cpu);
 	return 0;
+}
+
+int trace_rb_cpu_prepare(unsigned int cpu, struct hlist_node *node)
+{
+	struct trace_buffer *buffer = container_of(node, struct trace_buffer, node);
+
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+	if (cpuhp_in_ctrlprep(cpu)) {
+		/* Serialize size sampling and pointer/mask publication for this instance. */
+		guard(mutex)(&buffer->boot_prep_mutex);
+		return rb_prepare_cpu(buffer, cpu);
+	}
+#endif
+	return rb_prepare_cpu(buffer, cpu);
 }
 
 #ifdef CONFIG_RING_BUFFER_STARTUP_TEST

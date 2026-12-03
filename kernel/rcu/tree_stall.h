@@ -674,7 +674,7 @@ static void print_other_cpu_stall(unsigned long gp_seq, unsigned long gps)
 	pr_err("\t(detected by %d, t=%ld jiffies, g=%ld, q=%lu ncpus=%d)\n",
 	       smp_processor_id(), (long)(jiffies - gps),
 	       (long)rcu_seq_current(&rcu_state.gp_seq), totqlen,
-	       data_race(rcu_state.n_online_cpus)); // Diagnostic read
+	       atomic_read(&rcu_state.n_online_cpus));
 	if (ndetected) {
 		rcu_dump_cpu_stacks(gp_seq);
 
@@ -740,7 +740,7 @@ static void print_cpu_stall(unsigned long gp_seq, unsigned long gps)
 	pr_err("\t(t=%lu jiffies g=%ld q=%lu ncpus=%d)\n",
 		jiffies - gps,
 		(long)rcu_seq_current(&rcu_state.gp_seq), totqlen,
-		data_race(rcu_state.n_online_cpus)); // Diagnostic read
+		atomic_read(&rcu_state.n_online_cpus));
 
 	rcu_check_gp_kthread_expired_fqs_timer();
 	rcu_check_gp_kthread_starvation();

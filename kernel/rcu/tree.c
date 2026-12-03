@@ -64,6 +64,7 @@
 #include <linux/mm.h>
 #include <linux/kasan.h>
 #include <linux/context_tracking.h>
+#include <trace/events/cpuhp.h>
 #include "../time/tick-internal.h"
 
 #include "tree.h"
@@ -4134,7 +4135,7 @@ EXPORT_SYMBOL_GPL(rcu_lockdep_current_cpu_online);
 // whether spinlocks may be acquired safely.
 static bool rcu_init_invoked(void)
 {
-	return !!READ_ONCE(rcu_state.n_online_cpus);
+	return !!atomic_read(&rcu_state.n_online_cpus);
 }
 
 /*
@@ -4307,8 +4308,8 @@ static void rcu_spawn_rnp_kthreads(struct rcu_node *rnp)
  * Invoked early in the CPU-online process, when pretty much all services
  * are available.  The incoming CPU is not present.
  *
- * Initializes a CPU's per-CPU RCU data.  Note that only one online or
- * offline event can be happening at a given time.  Note also that we can
+ * Initializes a CPU's per-CPU RCU data. A boot helper may be preparing a
+ * different offline CPU; each target has only one owner. Note that we can
  * accept some slop in the rsp->gp_seq access due to the fact that this
  * CPU cannot possibly have any non-offloaded RCU callbacks in flight yet.
  * And any offloaded callbacks are being numbered elsewhere.
@@ -4353,10 +4354,13 @@ int rcutree_prepare_cpu(unsigned int cpu)
 	raw_spin_unlock_irqrestore_rcu_node(rnp, flags);
 
 	rcu_preempt_deferred_qs_init(rdp);
+	trace_cpuhp_prep_cost(cpu, 2, true);
 	rcu_spawn_rnp_kthreads(rnp);
+	trace_cpuhp_prep_cost(cpu, 2, false);
+	trace_cpuhp_prep_cost(cpu, 3, true);
 	rcu_spawn_cpu_nocb_kthread(cpu);
-	ASSERT_EXCLUSIVE_WRITER(rcu_state.n_online_cpus);
-	WRITE_ONCE(rcu_state.n_online_cpus, rcu_state.n_online_cpus + 1);
+	trace_cpuhp_prep_cost(cpu, 3, false);
+	atomic_inc(&rcu_state.n_online_cpus);
 
 	return 0;
 }
@@ -4579,8 +4583,7 @@ void rcutree_migrate_callbacks(int cpu)
  */
 int rcutree_dead_cpu(unsigned int cpu)
 {
-	ASSERT_EXCLUSIVE_WRITER(rcu_state.n_online_cpus);
-	WRITE_ONCE(rcu_state.n_online_cpus, rcu_state.n_online_cpus - 1);
+	atomic_dec(&rcu_state.n_online_cpus);
 	// Stop-machine done, so allow nohz_full to disable tick.
 	tick_dep_clear(TICK_DEP_BIT_RCU);
 	return 0;

@@ -1067,6 +1067,14 @@ Kernel parameters
 			STARTING prefixes and independent ONLINE callbacks across
 			targets, coalescing mask-wide updates. Default: disabled.
 
+	cpuhp.ctrlprep=	[X86-64,EARLY] With cpuhp.onekick=1 and stageflow off,
+			let a fully online helper run the audited control-side
+			PREPARE callbacks for its assigned offline target. The
+			boot CPU pins the registry, joins the worker before a
+			native start and handles pre-kick rollback after peers
+			drain. Ineligible callbacks retain boot-CPU ownership.
+			Does not change ordinary runtime hotplug. Default: off.
+
 	cpuhp.stageflow=	[X86-64,EARLY] With cpuhp.onekick=1, launch eligible
 			CPUs as private staging completes instead of walking a
 			batch in CPU order. Preparation may use any fully online

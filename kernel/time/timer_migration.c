@@ -2179,7 +2179,7 @@ static int __init tmigr_init(void)
 		tmigr_crossnode_level);
 
 	ret = cpuhp_setup_state_boot(CPUHP_TMIGR_PREPARE, "tmigr:prepare", true,
-				     tmigr_cpu_prepare, NULL, CPUHP_BULK_ORDERED);
+				     tmigr_cpu_prepare, NULL, CPUHP_BULK_PREP_HELPER);
 	if (ret)
 		goto err;
 

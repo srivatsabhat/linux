@@ -460,6 +460,11 @@ int relay_prepare_cpu(unsigned int cpu)
 
 	mutex_lock(&relay_channels_mutex);
 	list_for_each_entry(chan, &relay_channels, list) {
+		/* Do not invoke an arbitrary channel's create hook on a boot helper. */
+		if (cpuhp_in_ctrlprep(cpu) && !*per_cpu_ptr(chan->buf, cpu)) {
+			mutex_unlock(&relay_channels_mutex);
+			return -EOPNOTSUPP;
+		}
 		if (!relay_ensure_cpu_buf(chan, cpu)) {
 			pr_err("relay: cpu %d buffer creation failed\n", cpu);
 			mutex_unlock(&relay_channels_mutex);

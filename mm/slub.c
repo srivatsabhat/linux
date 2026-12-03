@@ -8696,8 +8696,8 @@ void __init kmem_cache_init(void)
 	/* Setup random freelists for each cache */
 	init_freelist_randomization();
 
-	cpuhp_setup_state_nocalls(CPUHP_SLUB_DEAD, "slub:dead", slub_cpu_setup,
-				  slub_cpu_dead);
+	cpuhp_setup_state_boot(CPUHP_SLUB_DEAD, "slub:dead", false, slub_cpu_setup,
+			       slub_cpu_dead, CPUHP_BULK_PREP_HELPER);
 
 	pr_info("SLUB: HWalign=%d, Order=%u-%u, MinObjects=%u, CPUs=%u, Nodes=%u\n",
 		cache_line_size(),

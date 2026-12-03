@@ -255,6 +255,8 @@ enum cpuhp_boot_policy {
 	CPUHP_BULK_START_LOCAL,
 	/* Ordered x86 PMU hook; only private hrtimer initialization may pass. */
 	CPUHP_BULK_START_PMU_TAIL,
+	/* A reviewed, control-side PREPARE callback for an offline target. */
+	CPUHP_BULK_PREP_HELPER,
 };
 
 int cpuhp_setup_state_boot(enum cpuhp_state state, const char *name, bool invoke,
@@ -269,6 +271,7 @@ struct cpumask;
 bool cpuhp_in_boot_cohort(unsigned int cpu);
 bool cpuhp_in_boot_activation(unsigned int cpu);
 bool cpuhp_in_onekick(unsigned int cpu);
+bool cpuhp_in_ctrlprep(unsigned int cpu);
 void sched_finish_onekick(void);
 bool cpuhp_in_starting_prefix(unsigned int cpu);
 bool cpuhp_boot_starting_requested(void);
@@ -286,6 +289,7 @@ static inline void relay_boot_cohort_published(const struct cpumask *cpus) { }
 #else
 static inline bool cpuhp_in_boot_cohort(unsigned int cpu) { return false; }
 static inline bool cpuhp_in_onekick(unsigned int cpu) { return false; }
+static inline bool cpuhp_in_ctrlprep(unsigned int cpu) { return false; }
 static inline bool cpuhp_in_boot_activation(unsigned int cpu) { return false; }
 static inline bool cpuhp_in_starting_prefix(unsigned int cpu) { return false; }
 static inline bool cpuhp_boot_starting_requested(void) { return false; }

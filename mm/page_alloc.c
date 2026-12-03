@@ -6532,7 +6532,7 @@ void __init page_alloc_init_cpuhp(void)
 
 	ret = cpuhp_setup_state_boot(CPUHP_PAGE_ALLOC, "mm/page_alloc:pcp", false,
 				     page_alloc_cpu_online, page_alloc_cpu_dead,
-				     CPUHP_BULK_ORDERED);
+				     CPUHP_BULK_PREP_HELPER);
 	WARN_ON(ret < 0);
 }
 
