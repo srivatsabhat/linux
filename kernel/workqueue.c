@@ -6998,7 +6998,7 @@ void __init wq_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a)
 		 * Name the first worker, but don't reserve its ID or touch
 		 * the pool. PREPARE will check that ID 0 is still available.
 		 */
-		worker = alloc_pool_worker(pool, 0, true, a->trace_kthreads ? &key : NULL);
+		worker = alloc_pool_worker(pool, 0, true, a->tag_kthreads ? &key : NULL);
 		if (!worker)
 			continue;
 		worker->pool = pool;	/* private lookup key, not attached */
@@ -7036,7 +7036,7 @@ static bool wq_start_prefetched_worker(struct boot_prep_assets *a, struct worker
 		if (ida_alloc_max(&pool->worker_ida, 0, GFP_KERNEL) < 0)
 			break;
 		list_del_init(&worker->node);
-		attach_and_start_worker(pool, worker, a->trace_kthreads ? &key : NULL);
+		attach_and_start_worker(pool, worker, a->tag_kthreads ? &key : NULL);
 		return true;
 	}
 	return false;

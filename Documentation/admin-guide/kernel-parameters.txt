@@ -1075,6 +1075,13 @@ Kernel parameters
 			drain. Ineligible callbacks retain boot-CPU ownership.
 			Does not change ordinary runtime hotplug. Default: off.
 
+	cpuhp.kthprio=	[X86-64,EARLY] During batched single-kick with boot-CPU
+			PREPARE, let kthreadd pick the staging request of the
+			target being joined ahead of other staged requests.
+			If any ordinary request is queued, keep FIFO order.
+			Does not change native launch order or runtime hotplug.
+			Default: off.
+
 	cpuhp.stageflow=	[X86-64,EARLY] With cpuhp.onekick=1, launch eligible
 			CPUs as private staging completes instead of walking a
 			batch in CPU order. Preparation may use any fully online

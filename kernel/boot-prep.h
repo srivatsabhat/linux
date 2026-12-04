@@ -14,12 +14,15 @@ struct boot_prep_assets {
 	struct list_head workers;
 	void __percpu *csd;
 	unsigned int nthreads, nbuffers, nworkers, ncsd;
-	bool trace_kthreads;
+	bool tag_kthreads;
 };
 
 #if defined(CONFIG_HOTPLUG_PARALLEL) && defined(CONFIG_X86_64) && \
 	defined(CONFIG_HOTPLUG_CPU) && defined(CONFIG_HOTPLUG_CORE_SYNC_FULL)
 #define HAVE_CPUHP_BOOT_PREFETCH
+bool __init boot_kthprio_start(void);
+void __init boot_kthprio_focus(unsigned int cpu);
+void __init boot_kthprio_stop(void);
 struct boot_prep_assets *cpuhp_boot_assets(unsigned int cpu);
 bool cpuhp_boot_wd_guard(unsigned int cpu);
 void __init workqueue_boot_cohort_unadmit(unsigned int cpu);

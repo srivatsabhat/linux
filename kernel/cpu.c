@@ -636,7 +636,7 @@ struct onekick_run {
 	struct ctrlprep *prep;
 	atomic_t outstanding;
 	unsigned int sent;
-	bool hv, stimer;
+	bool hv, stimer, kthprio;
 };
 
 static struct onekick_run *one_run __read_mostly;
@@ -2635,6 +2635,14 @@ static int __init parse_ctrlprep(char *arg)
 }
 early_param("cpuhp.ctrlprep", parse_ctrlprep);
 
+static bool kthprio_requested __initdata;
+
+static int __init parse_kthprio(char *arg)
+{
+	return arg ? kstrtobool(arg, &kthprio_requested) : -EINVAL;
+}
+early_param("cpuhp.kthprio", parse_kthprio);
+
 #ifdef CONFIG_PROVE_LOCKING
 static unsigned int one_fail_cpu __initdata = UINT_MAX;
 static unsigned int prep_fail_cpu __initdata = UINT_MAX;
@@ -4309,6 +4317,8 @@ static void __init onekick_launch(struct boot_ready *ctx, struct onekick_run *ru
 	struct x86_pub_target *p = &ctx->pub[cpu];
 	int ret;
 
+	if (run->kthprio)
+		boot_kthprio_focus(cpu);
 	if (!s->flow) {
 		if (s->queued)
 			flush_work(&s->work);
@@ -4499,7 +4509,8 @@ static void __init onekick_epoch(struct boot_ready *ctx, struct onekick_run *run
 			owner = cpumask_next_wrap(owner, &run->full);
 			boot_stage_init(ctx, &ctx->stages[cpu], cpu, owner);
 			ctx->stages[cpu].ctrl = prep;
-			ctx->stages[cpu].assets.trace_kthreads = trace_cpuhp_kthread_enabled();
+			ctx->stages[cpu].assets.tag_kthreads =
+				run->kthprio || trace_cpuhp_kthread_enabled();
 			if (owner != bp)
 				boot_stage_queue(ctx, &ctx->stages[cpu]);
 			cpumask_set_cpu(cpu, &run->batch);
@@ -4543,6 +4554,8 @@ static bool __init onekick_boot(struct boot_ready *ctx, unsigned int max_cpus)
 		return onekick_decline("rowflow selected");
 	if (ctrlprep_requested && stageflow_requested)
 		return onekick_decline("ctrlprep requires batched single-kick");
+	if (kthprio_requested && (ctrlprep_requested || stageflow_requested))
+		return onekick_decline("kthprio requires batched single-kick with BP PREPARE");
 	if (!cpuhp_smt_aware() || !topology_is_primary_thread(bp))
 		return onekick_decline("unsupported boot CPU or SMT topology");
 	why = x86_boot_onekick_blocker();
@@ -4629,6 +4642,13 @@ static bool __init onekick_boot(struct boot_ready *ctx, unsigned int max_cpus)
 		}
 		ctx->pub[parent].child = cpu;
 	}
+	if (kthprio_requested) {
+		if (!boot_kthprio_start()) {
+			onekick_decline("kthread queue index unavailable");
+			goto unlock;
+		}
+		run->kthprio = true;
+	}
 	cpumask_set_cpu(bp, &run->full);
 	if (run->prep)
 		cpuhp_tasks_frozen = 0;
@@ -4648,6 +4668,8 @@ static bool __init onekick_boot(struct boot_ready *ctx, unsigned int max_cpus)
 	cpumask_and(&run->eligible, primary, &intended);
 	onekick_epoch(ctx, run, &intended);
 finish:
+	if (run->kthprio)
+		boot_kthprio_stop();
 	relay_boot_cohort_published(&intended);
 	page_alloc_boot_cohort_done();
 	sched_finish_onekick();

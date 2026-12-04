@@ -31,6 +31,7 @@
 #include <trace/events/sched.h>
 
 #include "boot-kthread.h"
+#include "boot-prep.h"
 
 static DEFINE_SPINLOCK(kthread_create_lock);
 static LIST_HEAD(kthread_create_list);
@@ -54,6 +55,112 @@ struct kthread_create_info
 
 	struct list_head list;
 };
+
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+struct kthprio_slot {
+	struct kthread_create_info *only;
+	unsigned int count;
+};
+
+struct kthprio_queue {
+	unsigned int target, focuses, queued, dequeued, expedited, ordinary;
+	struct kthprio_slot slots[];
+};
+
+/* Accessed only under kthread_create_lock. The normal list owns each request. */
+static struct kthprio_queue *boot_queue __read_mostly;
+
+bool __init boot_kthprio_start(void)
+{
+	struct kthread_create_info *create;
+	struct kthprio_queue *q;
+
+	q = kvzalloc(struct_size(q, slots, nr_cpu_ids), GFP_KERNEL);
+	if (!q)
+		return false;
+
+	guard(spinlock)(&kthread_create_lock);
+	/* No staging request has been submitted yet. Respect queued ordinary work. */
+	list_for_each_entry(create, &kthread_create_list, list)
+		q->ordinary++;
+	boot_queue = q;
+	return true;
+}
+
+void __init boot_kthprio_focus(unsigned int cpu)
+{
+	guard(spinlock)(&kthread_create_lock);
+	boot_queue->target = cpu;
+	boot_queue->focuses++;
+	trace_cpuhp_kthprio(cpu, 0, 0, 0, boot_queue->focuses);
+}
+
+void __init boot_kthprio_stop(void)
+{
+	struct kthprio_queue *q;
+
+	scoped_guard(spinlock, &kthread_create_lock) {
+		q = boot_queue;
+		boot_queue = NULL;
+	}
+	pr_info("CPUHP kthprio: focuses=%u queued=%u dequeued=%u expedited=%u pending=%u\n",
+		q->focuses, q->queued, q->dequeued, q->expedited, q->queued - q->dequeued);
+	kvfree(q);
+}
+
+static void kthprio_enqueue(struct kthread_create_info *create)
+{
+	struct kthprio_queue *q = boot_queue;
+	struct kthprio_slot *s;
+
+	if (likely(!q))
+		return;
+	if (!create->boot_key.kind) {
+		q->ordinary++;
+		return;
+	}
+	s = &q->slots[create->boot_key.target];
+	/* Overlapping requests for one target (e.g. cancellation) stay FIFO. */
+	s->only = s->count++ ? NULL : create;
+	q->queued++;
+}
+
+static struct kthread_create_info *kthprio_pick(struct kthread_create_info *head)
+{
+	struct kthprio_queue *q = boot_queue;
+	struct kthread_create_info *create = head;
+	struct kthprio_slot *s;
+
+	if (likely(!q))
+		return head;
+	if (!q->ordinary) {
+		struct kthread_create_info *preferred = q->slots[q->target].only;
+
+		if (preferred && preferred != head) {
+			create = preferred;
+			q->expedited++;
+			trace_cpuhp_kthprio(q->target, create->boot_key.kind,
+					    create->boot_key.slot, head->boot_key.target,
+					    q->focuses);
+		}
+	}
+	if (!create->boot_key.kind) {
+		q->ordinary--;
+		return create;
+	}
+	s = &q->slots[create->boot_key.target];
+	s->only = NULL;
+	s->count--;
+	q->dequeued++;
+	return create;
+}
+#else
+static inline void kthprio_enqueue(struct kthread_create_info *create) { }
+static inline struct kthread_create_info *kthprio_pick(struct kthread_create_info *head)
+{
+	return head;
+}
+#endif
 
 struct kthread {
 	unsigned long flags;
@@ -504,6 +611,7 @@ struct task_struct *__kthread_create_on_node(int (*threadfn)(void *data),
 
 	spin_lock(&kthread_create_lock);
 	list_add_tail(&create->list, &kthread_create_list);
+	kthprio_enqueue(create);
 	boot_kthread_mark(key, BKT_ENQUEUE, 0, 0);
 	spin_unlock(&kthread_create_lock);
 
@@ -875,6 +983,7 @@ int kthreadd(void *unused)
 
 			create = list_entry(kthread_create_list.next,
 					    struct kthread_create_info, list);
+			create = kthprio_pick(create);
 			list_del_init(&create->list);
 			boot_kthread_mark(&create->boot_key, BKT_DEQUEUE, 0, 0);
 			spin_unlock(&kthread_create_lock);

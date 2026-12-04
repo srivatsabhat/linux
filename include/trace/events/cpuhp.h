@@ -84,6 +84,28 @@ TRACE_EVENT(cpuhp_onekick_step,
 		  __entry->enter, __entry->exit, __entry->result)
 );
 
+TRACE_EVENT(cpuhp_kthprio,
+	TP_PROTO(unsigned int target, unsigned int kind, unsigned int slot,
+		 unsigned int fifo_target, unsigned int focus),
+	TP_ARGS(target, kind, slot, fifo_target, focus),
+	TP_STRUCT__entry(
+		__field(unsigned int, target)
+		__field(unsigned int, kind)
+		__field(unsigned int, slot)
+		__field(unsigned int, head)
+		__field(unsigned int, focus)
+	),
+	TP_fast_assign(
+		__entry->target = target;
+		__entry->kind = kind;
+		__entry->slot = slot;
+		__entry->head = fifo_target;
+		__entry->focus = focus;
+	),
+	TP_printk("target=%u kind=%u slot=%u head=%u focus=%u", __entry->target, __entry->kind,
+		  __entry->slot, __entry->head, __entry->focus)
+);
+
 TRACE_EVENT(cpuhp_kthread,
 	TP_PROTO(unsigned int target, unsigned int kind, unsigned int slot,
 		 unsigned int edge, int child, int result),

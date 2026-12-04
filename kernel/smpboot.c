@@ -265,7 +265,7 @@ void __init smpboot_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a)
 
 	list_for_each_entry_safe(p, next, &todo, list) {
 		key.slot++;
-		p->tsk = smpboot_alloc_thread(p->ht, cpu, a->trace_kthreads ? &key : NULL);
+		p->tsk = smpboot_alloc_thread(p->ht, cpu, a->tag_kthreads ? &key : NULL);
 		if (IS_ERR(p->tsk)) {
 			list_del(&p->list);
 			kfree(p);
