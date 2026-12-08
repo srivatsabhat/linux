@@ -2239,6 +2239,14 @@ Kernel parameters
 			boot time. When false, unconditionally disables IA32 emulation.
 
 
+	idle_inject.on_demand= [KNL,EARLY]
+			Private boot experiment with CONFIG_IDLE_INJECT. With
+			1, create masked idle-injection threads on registration
+			of a device; with 0, keep eager per-CPU boot threads.
+			Both modes retain the idle-injection API and hotplug
+			semantics. An explicit setting logs the post-SMP thread
+			and device census. Default: 0.
+
 	idle=		[X86,EARLY]
 			Format: idle=poll, idle=halt, idle=nomwait
 

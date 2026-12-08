@@ -37,6 +37,7 @@
 
 #include <linux/cpu.h>
 #include <linux/hrtimer.h>
+#include <linux/init.h>
 #include <linux/kthread.h>
 #include <linux/mutex.h>
 #include <linux/sched.h>
@@ -95,6 +96,18 @@ static DEFINE_PER_CPU(struct idle_inject_device *, idle_inject_device);
 
 /* Serialize CPU ownership changes and the associated thread lifecycle. */
 static DEFINE_MUTEX(idle_inject_lock);
+static bool idle_inject_on_demand __ro_after_init;
+static bool idle_inject_pilot __initdata;
+
+static int __init parse_on_demand(char *arg)
+{
+	int ret = arg ? kstrtobool(arg, &idle_inject_on_demand) : -EINVAL;
+
+	if (!ret)
+		idle_inject_pilot = true;
+	return ret;
+}
+early_param("idle_inject.on_demand", parse_on_demand);
 
 /**
  * idle_inject_wakeup - Wake up idle injection threads
@@ -317,6 +330,14 @@ static int idle_inject_should_run(unsigned int cpu)
 	return iit->should_run;
 }
 
+static struct smp_hotplug_thread idle_inject_threads = {
+	.store = &idle_inject_thread.tsk,
+	.setup = idle_inject_setup,
+	.thread_fn = idle_inject_fn,
+	.thread_comm = "idle_inject/%u",
+	.thread_should_run = idle_inject_should_run,
+};
+
 /**
  * idle_inject_register_full - initialize idle injection on a set of CPUs
  * @cpumask: CPUs to be affected by idle injection
@@ -359,17 +380,12 @@ struct idle_inject_device *idle_inject_register_full(struct cpumask *cpumask,
 		per_cpu(idle_inject_device, cpu) = ii_dev;
 	}
 
-	ii_dev->threads = (struct smp_hotplug_thread) {
-		.store = &idle_inject_thread.tsk,
-		.setup = idle_inject_setup,
-		.thread_fn = idle_inject_fn,
-		.thread_comm = "idle_inject/%u",
-		.thread_should_run = idle_inject_should_run,
-		.cpumask = to_cpumask(ii_dev->cpumask),
-	};
-
-	if (smpboot_register_percpu_thread(&ii_dev->threads))
-		goto out_rollback;
+	if (idle_inject_on_demand) {
+		ii_dev->threads = idle_inject_threads;
+		ii_dev->threads.cpumask = to_cpumask(ii_dev->cpumask);
+		if (smpboot_register_percpu_thread(&ii_dev->threads))
+			goto out_rollback;
+	}
 
 	mutex_unlock(&idle_inject_lock);
 
@@ -423,7 +439,8 @@ void idle_inject_unregister(struct idle_inject_device *ii_dev)
 
 	mutex_lock(&idle_inject_lock);
 
-	smpboot_unregister_percpu_thread(&ii_dev->threads);
+	if (idle_inject_on_demand)
+		smpboot_unregister_percpu_thread(&ii_dev->threads);
 
 	for_each_cpu(cpu, to_cpumask(ii_dev->cpumask))
 		per_cpu(idle_inject_device, cpu) = NULL;
@@ -433,3 +450,29 @@ void idle_inject_unregister(struct idle_inject_device *ii_dev)
 	kfree(ii_dev);
 }
 EXPORT_SYMBOL_NS_GPL(idle_inject_unregister, "IDLE_INJECT");
+
+static int __init idle_inject_init(void)
+{
+	if (idle_inject_on_demand)
+		return 0;
+	return smpboot_register_percpu_thread(&idle_inject_threads);
+}
+early_initcall(idle_inject_init);
+
+static int __init idle_inject_boot_census(void)
+{
+	unsigned int cpu, threads = 0, claimed = 0;
+
+	if (!idle_inject_pilot)
+		return 0;
+	guard(mutex)(&idle_inject_lock);
+	guard(cpus_read_lock)();
+	for_each_online_cpu(cpu) {
+		threads += !!per_cpu(idle_inject_thread, cpu).tsk;
+		claimed += !!per_cpu(idle_inject_device, cpu);
+	}
+	pr_info("boot census: demand=%u online=%u threads=%u claimed=%u\n",
+		idle_inject_on_demand, num_online_cpus(), threads, claimed);
+	return 0;
+}
+core_initcall(idle_inject_boot_census);
