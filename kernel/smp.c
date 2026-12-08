@@ -27,6 +27,9 @@
 #include <linux/sched/debug.h>
 #include <linux/jump_label.h>
 #include <linux/string_choices.h>
+#if defined(CONFIG_X86_64) && defined(CONFIG_HYPERV)
+#include <asm/mshyperv.h>
+#endif
 
 #include <trace/events/ipi.h>
 #define CREATE_TRACE_POINTS
@@ -1112,9 +1115,34 @@ void __init setup_nr_cpu_ids(void)
 		static_branch_enable(&ipi_mask_inlined);
 }
 
+static enum { BOOT_WALL_OFF, BOOT_WALL_HV, BOOT_WALL_TEST } boot_wall __initdata;
+
+static int __init parse_boot_wall(char *arg)
+{
+	if (arg && !strcmp(arg, "hv-ref"))
+		boot_wall = BOOT_WALL_HV;
+	else if (arg && !strcmp(arg, "test-mono"))
+		boot_wall = BOOT_WALL_TEST;
+	else
+		return -EINVAL;
+	return 0;
+}
+early_param("cpuhp.smp_clock", parse_boot_wall);
+
+static u64 __init boot_wall_now(void)
+{
+#if defined(CONFIG_X86_64) && defined(CONFIG_HYPERV)
+	if (boot_wall == BOOT_WALL_HV &&
+	    (ms_hyperv.features & HV_MSR_TIME_REF_COUNT_AVAILABLE))
+		return hv_read_reference_counter() * 100;
+#endif
+	return boot_wall == BOOT_WALL_TEST ? ktime_get_ns() : 0;
+}
+
 /* Called by boot processor to activate the rest. */
 void __init smp_init(void)
 {
+	u64 start = boot_wall ? boot_wall_now() : 0;
 	int num_nodes, num_cpus;
 
 	idle_threads_init();
@@ -1131,6 +1159,16 @@ void __init smp_init(void)
 
 	/* Any cleanup work */
 	smp_cpus_done(setup_max_cpus);
+	if (boot_wall) {
+		u64 end = boot_wall_now();
+
+		if (!start || end <= start)
+			pr_warn("CPUHP SMP wall: unresolved or unavailable clock\n");
+		else
+			pr_info("CPUHP SMP wall: clock=%s start_ns=%llu end_ns=%llu elapsed_ns=%llu\n",
+				boot_wall == BOOT_WALL_HV ? "hv-ref" : "test-mono",
+				start, end, end - start);
+	}
 }
 
 /**
