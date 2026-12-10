@@ -4294,14 +4294,64 @@ static void __init rcu_start_exp_gp_kworker(void)
 		sched_setscheduler_nocheck(rcu_exp_gp_kworker->task, SCHED_FIFO, &param);
 }
 
-static void rcu_spawn_rnp_kthreads(struct rcu_node *rnp)
+static bool rcu_rnp_kthreads_ready(struct rcu_node *rnp)
 {
-	if (rcu_scheduler_fully_active) {
-		mutex_lock(&rnp->kthread_mutex);
-		rcu_spawn_one_boost_kthread(rnp);
-		rcu_spawn_exp_par_gp_kworker(rnp);
-		mutex_unlock(&rnp->kthread_mutex);
+	return rnp->exp_kworker &&
+	       (!IS_ENABLED(CONFIG_RCU_BOOST) || rnp->boost_kthread_task);
+}
+
+static void rcu_owner_node_trace(struct rcu_node *rnp, unsigned int cpu,
+				 const char *edge, bool shared)
+{
+	unsigned int workers;
+	bool ready;
+
+	if (!cpuhp_owner_active() || !cpuhp_in_boot_cohort(cpu) ||
+	    !trace_rcu_owner_node_enabled())
+		return;
+
+	/* Acquire worker initialization before reporting published readiness. */
+	ready = smp_load_acquire(&rnp->kthread_setup_done);
+	workers = READ_ONCE(rnp->boost_kthread_task) ? BIT(0) : 0;
+	if (READ_ONCE(rnp->exp_kworker))
+		workers |= BIT(1);
+	trace_rcu_owner_node(cpu, rnp - rcu_get_root(), edge, workers, shared, ready);
+}
+
+static void rcu_spawn_rnp_kthreads(struct rcu_node *rnp, unsigned int cpu)
+{
+	bool shared;
+
+	if (!rcu_scheduler_fully_active)
+		return;
+
+	shared = cpuhp_owner_shared() && cpuhp_in_boot_cohort(cpu);
+	/* Pairs with completion publication below, after both workers are set up. */
+	if (shared && smp_load_acquire(&rnp->kthread_setup_done)) {
+		rcu_owner_node_trace(rnp, cpu, "reuse", shared);
+		return;
 	}
+
+	rcu_owner_node_trace(rnp, cpu, "wait", shared);
+	mutex_lock(&rnp->kthread_mutex);
+	rcu_owner_node_trace(rnp, cpu, "locked", shared);
+	if (!shared || !READ_ONCE(rnp->kthread_setup_done)) {
+		rcu_owner_node_trace(rnp, cpu, "boost_begin", shared);
+		rcu_spawn_one_boost_kthread(rnp);
+		rcu_owner_node_trace(rnp, cpu, "boost_end", shared);
+		rcu_owner_node_trace(rnp, cpu, "exp_begin", shared);
+		rcu_spawn_exp_par_gp_kworker(rnp);
+		rcu_owner_node_trace(rnp, cpu, "exp_end", shared);
+		if (rcu_rnp_kthreads_ready(rnp)) {
+			/* Publish setup to owners bypassing the node mutex. */
+			smp_store_release(&rnp->kthread_setup_done, true);
+		}
+	} else {
+		rcu_owner_node_trace(rnp, cpu, "reuse_locked", shared);
+	}
+	rcu_owner_node_trace(rnp, cpu, "unlock", shared);
+	mutex_unlock(&rnp->kthread_mutex);
+	rcu_owner_node_trace(rnp, cpu, "unlocked", shared);
 }
 
 /*
@@ -4355,7 +4405,7 @@ int rcutree_prepare_cpu(unsigned int cpu)
 
 	rcu_preempt_deferred_qs_init(rdp);
 	trace_cpuhp_prep_cost(cpu, 2, true);
-	rcu_spawn_rnp_kthreads(rnp);
+	rcu_spawn_rnp_kthreads(rnp, cpu);
 	trace_cpuhp_prep_cost(cpu, 2, false);
 	trace_cpuhp_prep_cost(cpu, 3, true);
 	rcu_spawn_cpu_nocb_kthread(cpu);
@@ -4685,7 +4735,7 @@ static int __init rcu_spawn_gp_kthread(void)
 	 * due to rcu_scheduler_fully_active.
 	 */
 	rcu_spawn_cpu_nocb_kthread(smp_processor_id());
-	rcu_spawn_rnp_kthreads(rdp->mynode);
+	rcu_spawn_rnp_kthreads(rdp->mynode, smp_processor_id());
 	rcu_spawn_core_kthreads();
 	/* Create kthread worker for expedited GPs */
 	rcu_start_exp_gp_kworker();
@@ -4792,6 +4842,7 @@ static void __init rcu_init_one(void)
 			init_waitqueue_head(&rnp->exp_wq[3]);
 			spin_lock_init(&rnp->exp_lock);
 			mutex_init(&rnp->kthread_mutex);
+			rnp->kthread_setup_done = false;
 			raw_spin_lock_init(&rnp->exp_poll_lock);
 			rnp->exp_seq_poll_rq = RCU_GET_STATE_COMPLETED;
 			INIT_WORK(&rnp->exp_poll_wq, sync_rcu_do_polled_gp);

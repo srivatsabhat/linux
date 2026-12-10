@@ -115,6 +115,7 @@ struct rcu_node {
 	struct mutex kthread_mutex;
 				/* Exclusion for thread spawning and affinity */
 				/*  manipulation. */
+	bool kthread_setup_done; /* Release-published after all node workers exist. */
 	struct task_struct *boost_kthread_task;
 				/* kthread that takes care of priority */
 				/*  boosting for this rcu_node structure. */

@@ -43,6 +43,31 @@ TRACE_EVENT(rcu_utilization,
 
 #if defined(CONFIG_TREE_RCU)
 
+TRACE_EVENT(rcu_owner_node,
+	TP_PROTO(unsigned int cpu, int node, const char *edge,
+		 unsigned int workers, bool shared, bool ready),
+	TP_ARGS(cpu, node, edge, workers, shared, ready),
+	TP_STRUCT__entry(
+		__field(unsigned int, cpu)
+		__field(int, node)
+		__string(edge, edge)
+		__field(unsigned int, workers)
+		__field(bool, shared)
+		__field(bool, ready)
+	),
+	TP_fast_assign(
+		__entry->cpu = cpu;
+		__entry->node = node;
+		__assign_str(edge);
+		__entry->workers = workers;
+		__entry->shared = shared;
+		__entry->ready = ready;
+	),
+	TP_printk("target=%u node=%d edge=%s workers=%u shared=%u ready=%u",
+		  __entry->cpu, __entry->node, __get_str(edge),
+		  __entry->workers, __entry->shared, __entry->ready)
+);
+
 /*
  * Tracepoint for grace-period events.  Takes a string identifying the
  * RCU flavor, the grace-period number, and a string identifying the

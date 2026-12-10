@@ -8,6 +8,23 @@
 
 #include <linux/tracepoint.h>
 
+TRACE_EVENT(tmigr_owner_prepare,
+	TP_PROTO(unsigned int cpu, const char *edge, int result),
+	TP_ARGS(cpu, edge, result),
+	TP_STRUCT__entry(
+		__field(unsigned int, cpu)
+		__string(edge, edge)
+		__field(int, result)
+	),
+	TP_fast_assign(
+		__entry->cpu = cpu;
+		__assign_str(edge);
+		__entry->result = result;
+	),
+	TP_printk("target=%u edge=%s result=%d", __entry->cpu,
+		  __get_str(edge), __entry->result)
+);
+
 /* Group events */
 TRACE_EVENT(tmigr_group_set,
 

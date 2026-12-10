@@ -4,6 +4,7 @@
  *
  * Copyright(C) 2022 linutronix GmbH
  */
+#include <linux/cpu.h>
 #include <linux/cpuhotplug.h>
 #include <linux/slab.h>
 #include <linux/smp.h>
@@ -2026,35 +2027,56 @@ static int tmigr_connect_old_root(struct tmigr_hierarchy *hier, int cpu,
 	return tmigr_setup_groups(hier, -1, old_root->numa_node, old_root, activate);
 }
 
-static long connect_old_root_work(void *arg)
+static void tmigr_owner_trace(unsigned int cpu, const char *edge, int ret)
 {
-	struct tmigr_group *old_root = arg;
-	struct tmigr_hierarchy *hier;
-	int cpu = smp_processor_id();
-
-	hier = __tmigr_get_hierarchy(cpu);
-	if (WARN_ON_ONCE(!hier))
-		return -EINVAL;
-
-	return tmigr_connect_old_root(hier, cpu, old_root, true);
+	if (cpuhp_owner_active() && cpuhp_in_boot_cohort(cpu) &&
+	    trace_tmigr_owner_prepare_enabled())
+		trace_tmigr_owner_prepare(cpu, edge, ret);
 }
 
-static int tmigr_add_cpu(unsigned int cpu)
+struct tmigr_root_work {
+	struct tmigr_group *old_root;
+	unsigned int target;
+};
+
+static long connect_old_root_work(void *arg)
+{
+	struct tmigr_root_work *work = arg;
+	struct tmigr_hierarchy *hier;
+	int cpu = smp_processor_id();
+	int ret;
+
+	tmigr_owner_trace(work->target, "worker_begin", 0);
+	hier = __tmigr_get_hierarchy(cpu);
+	if (WARN_ON_ONCE(!hier))
+		ret = -EINVAL;
+	else
+		ret = tmigr_connect_old_root(hier, cpu, work->old_root, true);
+
+	tmigr_owner_trace(work->target, "worker_end", ret);
+	return ret;
+}
+
+static int __tmigr_add_cpu(unsigned int cpu)
 {
 	struct tmigr_hierarchy *hier;
 	struct tmigr_group *old_root;
 	int node = cpu_to_node(cpu);
 	int ret;
 
-	guard(mutex)(&tmigr_mutex);
+	lockdep_assert_held(&tmigr_mutex);
 
+	tmigr_owner_trace(cpu, "hierarchy_begin", 0);
 	hier = tmigr_get_hierarchy(cpu);
+	tmigr_owner_trace(cpu, "hierarchy_end", IS_ERR(hier) ? PTR_ERR(hier) : 0);
 	if (IS_ERR(hier))
 		return PTR_ERR(hier);
 
 	old_root = hier->root;
 
+	tmigr_owner_trace(cpu, "groups_begin", 0);
 	ret = tmigr_setup_groups(hier, cpu, node, NULL, false);
+	tmigr_owner_trace(cpu, "groups_end", ret);
 
 	if (ret < 0)
 		return ret;
@@ -2063,6 +2085,7 @@ static int tmigr_add_cpu(unsigned int cpu)
 	if (old_root && old_root != hier->root) {
 		guard(migrate)();
 
+		tmigr_owner_trace(cpu, "root_begin", 0);
 		if (cpumask_test_cpu(smp_processor_id(), hier->cpumask)) {
 			/*
 			 * If the target belong to the same hierarchy, the old root is expected
@@ -2073,12 +2096,19 @@ static int tmigr_add_cpu(unsigned int cpu)
 			int target = cpumask_first_and(hier->cpumask, tmigr_available_cpumask);
 
 			if (target < nr_cpu_ids) {
+				struct tmigr_root_work work = {
+					.old_root = old_root,
+					.target = cpu,
+				};
+
 				/*
 				 * If the target doesn't belong to the same hierarchy as the current
 				 * CPU, activate from a relevant one to make sure the old root is
 				 * active.
 				 */
-				ret = work_on_cpu(target, connect_old_root_work, old_root);
+				tmigr_owner_trace(cpu, "remote_begin", 0);
+				ret = work_on_cpu(target, connect_old_root_work, &work);
+				tmigr_owner_trace(cpu, "remote_end", ret);
 			} else {
 				/*
 				 * No other available CPUs in the remote hierarchy. Link the
@@ -2088,11 +2118,26 @@ static int tmigr_add_cpu(unsigned int cpu)
 				ret = tmigr_connect_old_root(hier, cpu, old_root, false);
 			}
 		}
+		tmigr_owner_trace(cpu, "root_end", ret);
 	}
 
 	if (ret >= 0)
 		cpumask_set_cpu(cpu, hier->cpumask);
 
+	return ret;
+}
+
+static int tmigr_add_cpu(unsigned int cpu)
+{
+	int ret;
+
+	tmigr_owner_trace(cpu, "wait", 0);
+	mutex_lock(&tmigr_mutex);
+	tmigr_owner_trace(cpu, "locked", 0);
+	ret = __tmigr_add_cpu(cpu);
+	tmigr_owner_trace(cpu, "unlock", ret);
+	mutex_unlock(&tmigr_mutex);
+	tmigr_owner_trace(cpu, "unlocked", ret);
 	return ret;
 }
 
@@ -2102,8 +2147,10 @@ static int tmigr_cpu_prepare(unsigned int cpu)
 	int ret = 0;
 
 	/* Not first online attempt? */
-	if (tmc->tmgroup)
+	if (tmc->tmgroup) {
+		tmigr_owner_trace(cpu, "reuse", 0);
 		return ret;
+	}
 
 	raw_spin_lock_init(&tmc->lock);
 	timerqueue_init(&tmc->cpuevt.nextevt);
