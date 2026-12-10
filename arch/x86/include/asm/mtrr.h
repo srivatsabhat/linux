@@ -50,6 +50,7 @@ void guest_force_mtrr_state(struct mtrr_var_range *var, unsigned int num_var,
 extern u8 mtrr_type_lookup(u64 addr, u64 end, u8 *uniform);
 extern void mtrr_save_fixed_ranges(void *);
 extern void mtrr_save_state(void);
+bool mtrr_boot_needs_fixed_save(void);
 extern int mtrr_add(unsigned long base, unsigned long size,
 		    unsigned int type, bool increment);
 extern int mtrr_add_page(unsigned long base, unsigned long size,
@@ -80,6 +81,7 @@ static inline u8 mtrr_type_lookup(u64 addr, u64 end, u8 *uniform)
 }
 #define mtrr_save_fixed_ranges(arg) do {} while (0)
 #define mtrr_save_state() do {} while (0)
+static inline bool mtrr_boot_needs_fixed_save(void) { return false; }
 static inline int mtrr_add(unsigned long base, unsigned long size,
 			   unsigned int type, bool increment)
 {

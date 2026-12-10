@@ -82,6 +82,9 @@
 #include <asm/numa.h>
 #include <asm/tlbflush.h>
 #include <asm/mtrr.h>
+#ifdef CONFIG_HYPERV
+#include <asm/mshyperv.h>
+#endif
 #include <asm/mwait.h>
 #include <asm/apic.h>
 #include <asm/io_apic.h>
@@ -1517,15 +1520,9 @@ static int send_boot_cpu(u32 apicid, unsigned int cpu, unsigned long start_ip)
 	return ret;
 }
 
-static int prepare_native_kick(unsigned int cpu, struct task_struct *tidle, u32 *id,
-			       unsigned long *entry)
+static int native_boot_apicid(unsigned int cpu, u32 *id)
 {
 	u32 apicid = apic->cpu_present_to_apicid(cpu);
-	int err;
-
-	lockdep_assert_irqs_enabled();
-
-	pr_debug("++++++++++++++++++++=_---CPU UP  %u\n", cpu);
 
 	if (apicid == BAD_APICID || !apic_id_valid(apicid)) {
 		pr_err("CPU %u has invalid APIC ID %x. Aborting bringup\n", cpu, apicid);
@@ -1536,6 +1533,21 @@ static int prepare_native_kick(unsigned int cpu, struct task_struct *tidle, u32 
 		pr_err("CPU %u APIC ID %x is not present. Aborting bringup\n", cpu, apicid);
 		return -EINVAL;
 	}
+
+	*id = apicid;
+	return 0;
+}
+
+static int prepare_native_kick(unsigned int cpu, struct task_struct *tidle, u32 *id,
+			       unsigned long *entry)
+{
+	int err;
+
+	lockdep_assert_irqs_enabled();
+	pr_debug("++++++++++++++++++++=_---CPU UP  %u\n", cpu);
+	err = native_boot_apicid(cpu, id);
+	if (err)
+		return err;
 
 	/*
 	 * Save current MTRR state in case it was changed since early boot
@@ -1550,8 +1562,7 @@ static int prepare_native_kick(unsigned int cpu, struct task_struct *tidle, u32 
 	if (err)
 		return err;
 
-	*id = apicid;
-	*entry = prepare_boot_cpu(apicid, cpu, tidle);
+	*entry = prepare_boot_cpu(*id, cpu, tidle);
 	return 0;
 }
 
@@ -1594,6 +1605,94 @@ int __init x86_boot_send_kick(unsigned int cpu, const struct x86_boot_kick *kick
 }
 #endif
 
+#ifdef HAVE_X86_BOOT_DISCOVERY
+/* Only clear this after both AP arrival and sender return for all claims. */
+static bool owner_boot_epoch __ro_after_init;
+
+const char *__init x86_boot_owner_blocker(void)
+{
+	const char *why = x86_boot_onekick_blocker();
+
+	if (why)
+		return why;
+	if (!get_cache_aps_delayed_init())
+		return "cache initialization is not delayed until the boot join";
+
+	if (!mtrr_boot_needs_fixed_save())
+		return NULL;
+#ifdef CONFIG_HYPERV
+	/* Admit virtual fixed ranges only on a conventional child partition. */
+	if (hypervisor_is_type(X86_HYPER_MS_HYPERV) && !ms_hyperv.vtl &&
+	    !(ms_hyperv.priv_high & (HV_CREATE_PARTITIONS | HV_ISOLATION)))
+		return NULL;
+#endif
+	return "fixed MTRRs require per-launch firmware state refresh";
+}
+
+int __init x86_boot_owner_begin(void)
+{
+	const char *why = x86_boot_owner_blocker();
+	unsigned long entry = real_mode_header->trampoline_start;
+
+	lockdep_assert_cpus_held();
+	if (why) {
+		pr_info("owner launch unavailable: %s\n", why);
+		return -EOPNOTSUPP;
+	}
+	if (WARN_ON_ONCE(owner_boot_epoch || num_online_cpus() != 1 ||
+			 raw_smp_processor_id() != get_boot_cpu_id()))
+		return -EBUSY;
+
+	/*
+	 * Parallel native wakeup resolves a target by APIC ID. The trampoline
+	 * entry and warm-reset vector are identical for the entire epoch.
+	 * Only target-private stacks are prepared by the individual owners.
+	 */
+	WRITE_ONCE(initial_code, (unsigned long)start_secondary);
+	mtrr_save_state();
+	if (x86_platform.legacy.warm_reset)
+		smpboot_setup_warm_reset_vector(entry);
+	/* Publish the trampoline and epoch-wide vector before any owner runs. */
+	smp_store_release(&owner_boot_epoch, true);
+	return 0;
+}
+
+int __init x86_boot_owner_prepare(unsigned int cpu, struct task_struct *idle,
+				  struct x86_boot_kick *kick)
+{
+	int ret;
+
+	lockdep_assert_irqs_enabled();
+	/* Pairs with x86_boot_owner_begin() before using the epoch's entry. */
+	if (WARN_ON_ONCE(!smp_load_acquire(&owner_boot_epoch)))
+		return -EINVAL;
+	ret = native_boot_apicid(cpu, &kick->apicid);
+	if (ret)
+		return ret;
+	per_cpu(fpu_fpregs_owner_ctx, cpu) = NULL;
+	ret = common_cpu_up(cpu, idle);
+	if (ret)
+		return ret;
+	idle->thread.sp = (unsigned long)task_pt_regs(idle);
+	init_espfix_ap(cpu);
+	kick->start_ip = real_mode_header->trampoline_start;
+	pr_debug("Owner CPU%u preparing CPU%u APIC %x\n",
+		 raw_smp_processor_id(), cpu, kick->apicid);
+	return 0;
+}
+
+void __init x86_boot_owner_end(void)
+{
+	if (WARN_ON_ONCE(!owner_boot_epoch))
+		return;
+	/* Refresh on the BP before the existing delayed cache rendezvous. */
+	mtrr_save_state();
+	if (x86_platform.legacy.warm_reset)
+		smpboot_restore_warm_reset_vector();
+	WRITE_ONCE(owner_boot_epoch, false);
+}
+#endif
+
 int arch_cpuhp_kick_ap_alive(unsigned int cpu, struct task_struct *tidle)
 {
 	return smp_ops.kick_ap_alive(cpu, tidle);
@@ -1601,6 +1700,10 @@ int arch_cpuhp_kick_ap_alive(unsigned int cpu, struct task_struct *tidle)
 
 void arch_cpuhp_cleanup_kick_cpu(unsigned int cpu)
 {
+#ifdef HAVE_X86_BOOT_DISCOVERY
+	if (unlikely(READ_ONCE(owner_boot_epoch)))
+		return;
+#endif
 	/* Cleanup possible dangling ends... */
 	if (smp_ops.kick_ap_alive == native_kick_ap && x86_platform.legacy.warm_reset)
 		smpboot_restore_warm_reset_vector();

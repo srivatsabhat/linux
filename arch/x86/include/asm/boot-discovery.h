@@ -33,6 +33,12 @@ struct x86_pub_target {
 DECLARE_PER_CPU(struct x86_pub_target *, x86_pub_target);
 bool x86_boot_can_pubflow(void);
 const char *x86_boot_onekick_blocker(void);
+struct x86_boot_kick;
+const char *x86_boot_owner_blocker(void);
+int x86_boot_owner_begin(void);
+int x86_boot_owner_prepare(unsigned int cpu, struct task_struct *idle,
+			   struct x86_boot_kick *kick);
+void x86_boot_owner_end(void);
 #ifdef CONFIG_HYPERV_TIMER
 bool hv_stimer_can_onekick(int (*up)(unsigned int), int (*down)(unsigned int));
 void cpuhp_onekick_stimer_registered(unsigned int cpu);

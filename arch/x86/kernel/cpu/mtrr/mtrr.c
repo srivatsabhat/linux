@@ -594,6 +594,16 @@ void __init mtrr_bp_init(void)
 		pr_info("MTRRs disabled %s\n", why);
 }
 
+static bool mtrr_needs_fixed_save(void)
+{
+	return mtrr_enabled() && mtrr_state.have_fixed;
+}
+
+bool __init mtrr_boot_needs_fixed_save(void)
+{
+	return mtrr_needs_fixed_save();
+}
+
 /**
  * mtrr_save_state - Save current fixed-range MTRR state of the first
  *	cpu in cpu_online_mask.
@@ -602,7 +612,7 @@ void mtrr_save_state(void)
 {
 	int first_cpu;
 
-	if (!mtrr_enabled() || !mtrr_state.have_fixed)
+	if (!mtrr_needs_fixed_save())
 		return;
 
 	first_cpu = cpumask_first(cpu_online_mask);
