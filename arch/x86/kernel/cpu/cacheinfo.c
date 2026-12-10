@@ -11,7 +11,9 @@
 #include <linux/cacheinfo.h>
 #include <linux/cpu.h>
 #include <linux/cpuhotplug.h>
+#include <linux/mutex.h>
 #include <linux/stop_machine.h>
+#include <linux/stop_machine_boot.h>
 
 #include <asm/amd/nb.h>
 #include <asm/cacheinfo.h>
@@ -22,6 +24,9 @@
 #include <asm/tlbflush.h>
 
 #include "cpu.h"
+
+#define CREATE_TRACE_POINTS
+#include <trace/events/cpuhp_owner_cache.h>
 
 /* Shared last level cache maps */
 DEFINE_PER_CPU_READ_MOSTLY(cpumask_var_t, cpu_llc_shared_map);
@@ -647,6 +652,24 @@ int populate_cache_leaves(unsigned int cpu)
 static unsigned long saved_cr4;
 static DEFINE_RAW_SPINLOCK(cache_disable_lock);
 
+static DEFINE_PER_CPU(struct stop_machine_boot_cpu, cache_boot_stop);
+static DEFINE_PER_CPU(struct cpuhp_owner_cache_sample, cache_boot_sample);
+static DEFINE_MUTEX(cache_boot_trace_mutex);
+static unsigned int cache_boot_trace_epoch;
+
+static __always_inline void
+cache_boot_stamp(struct cpuhp_owner_cache_sample *sample,
+		 enum cpuhp_owner_cache_edge edge)
+{
+	if (!sample)
+		return;
+	if (sample->ns[edge]) {
+		sample->duplicate = true;
+		return;
+	}
+	sample->ns[edge] = ktime_get_raw_fast_ns();
+}
+
 /*
  * Cache flushing is the most time-consuming step when programming the
  * MTRRs.  On many Intel CPUs without known erratas, it can be skipped
@@ -658,7 +681,8 @@ static void maybe_flush_caches(void)
 		wbinvd();
 }
 
-void cache_disable(void) __acquires(cache_disable_lock)
+static void cache_disable_sample(struct cpuhp_owner_cache_sample *sample)
+	__acquires(cache_disable_lock)
 {
 	unsigned long cr0;
 
@@ -667,7 +691,9 @@ void cache_disable(void) __acquires(cache_disable_lock)
 	 * for this CPU while the MTRRs are changed, but changing this
 	 * requires more invasive changes to the way the kernel boots.
 	 */
+	cache_boot_stamp(sample, CACHE_BOOT_LOCK_WAIT);
 	raw_spin_lock(&cache_disable_lock);
+	cache_boot_stamp(sample, CACHE_BOOT_LOCKED);
 
 	/* Enter the no-fill (CD=1, NW=0) cache mode and flush caches. */
 	cr0 = read_cr0() | X86_CR0_CD;
@@ -689,6 +715,12 @@ void cache_disable(void) __acquires(cache_disable_lock)
 		mtrr_disable();
 
 	maybe_flush_caches();
+	cache_boot_stamp(sample, CACHE_BOOT_DISABLED);
+}
+
+void cache_disable(void) __acquires(cache_disable_lock)
+{
+	cache_disable_sample(NULL);
 }
 
 void cache_enable(void) __releases(cache_disable_lock)
@@ -710,22 +742,34 @@ void cache_enable(void) __releases(cache_disable_lock)
 	raw_spin_unlock(&cache_disable_lock);
 }
 
-static void cache_cpu_init(void)
+static void cache_cpu_init_sample(struct cpuhp_owner_cache_sample *sample)
 {
 	unsigned long flags;
 
 	local_irq_save(flags);
+	cache_boot_stamp(sample, CACHE_BOOT_ENTER);
 
 	if (memory_caching_control & CACHE_MTRR) {
-		cache_disable();
+		cache_disable_sample(sample);
 		mtrr_generic_set_state();
+		cache_boot_stamp(sample, CACHE_BOOT_MTRR_DONE);
 		cache_enable();
+		cache_boot_stamp(sample, CACHE_BOOT_ENABLED);
 	}
 
-	if (memory_caching_control & CACHE_PAT)
+	if (memory_caching_control & CACHE_PAT) {
+		cache_boot_stamp(sample, CACHE_BOOT_PAT_BEGIN);
 		pat_cpu_init();
+		cache_boot_stamp(sample, CACHE_BOOT_PAT_DONE);
+	}
 
+	cache_boot_stamp(sample, CACHE_BOOT_EXIT);
 	local_irq_restore(flags);
+}
+
+static void cache_cpu_init(void)
+{
+	cache_cpu_init_sample(NULL);
 }
 
 static bool cache_aps_delayed_init = true;
@@ -740,10 +784,17 @@ bool get_cache_aps_delayed_init(void)
 	return cache_aps_delayed_init;
 }
 
-static int cache_rendezvous_handler(void *unused)
+static int cache_rendezvous_handler(void *data)
 {
+	struct stop_machine_boot_trace *trace = data;
+	struct cpuhp_owner_cache_sample *sample = NULL;
+
+	if (trace && this_cpu_read(cache_boot_stop.epoch) == trace->epoch) {
+		sample = this_cpu_ptr(&cache_boot_sample);
+		sample->epoch = trace->epoch;
+	}
 	if (get_cache_aps_delayed_init() || !cpu_online(smp_processor_id()))
-		cache_cpu_init();
+		cache_cpu_init_sample(sample);
 
 	return 0;
 }
@@ -795,6 +846,130 @@ static int cache_ap_offline(unsigned int cpu)
 	return 0;
 }
 
+static unsigned int cache_boot_missing(const u64 *ns, unsigned int nr,
+				       unsigned int required)
+{
+	unsigned int i, missing = 0;
+
+	for (i = 0; i < nr; i++) {
+		if ((required & BIT(i)) && !ns[i])
+			missing |= BIT(i);
+	}
+	return missing;
+}
+
+static bool cache_boot_reversed(u64 first, u64 last)
+{
+	return first && last && first > last;
+}
+
+static bool cache_boot_ordered(const u64 *ns, unsigned int first, unsigned int nr)
+{
+	u64 prev = 0;
+	unsigned int i;
+
+	for (i = first; i < nr; i++) {
+		if (!ns[i])
+			continue;
+		if (cache_boot_reversed(prev, ns[i]))
+			return false;
+		prev = ns[i];
+	}
+	return true;
+}
+
+static void cache_boot_report(struct stop_machine_boot_trace *trace, int ret,
+			      int gate_ret)
+{
+	unsigned int required = BIT(CACHE_BOOT_ENTER) | BIT(CACHE_BOOT_EXIT);
+	struct cpuhp_owner_cache_report report = {
+		.expected = num_online_cpus(),
+		.control = memory_caching_control,
+		.ret = ret,
+		.gate_ret = gate_ret,
+	};
+	unsigned int cpu;
+
+	if (memory_caching_control & CACHE_MTRR)
+		required |= GENMASK(CACHE_BOOT_ENABLED, CACHE_BOOT_LOCK_WAIT);
+	if (memory_caching_control & CACHE_PAT)
+		required |= BIT(CACHE_BOOT_PAT_BEGIN) | BIT(CACHE_BOOT_PAT_DONE);
+
+	for_each_online_cpu(cpu) {
+		struct stop_machine_boot_cpu *stop = per_cpu_ptr(trace->cpu, cpu);
+		struct cpuhp_owner_cache_sample *cache = per_cpu_ptr(&cache_boot_sample, cpu);
+		const u64 *s = stop->ns, *c = cache->ns, *t = trace->ns;
+
+		report.cpu = cpu;
+		report.flags = CACHE_BOOT_CLOCK_UNQUALIFIED;
+		report.call_missing = cache_boot_missing(t, SM_BOOT_CALL_NR,
+							  GENMASK(SM_BOOT_CALL_NR - 1, 0));
+		report.stop_missing = cache_boot_missing(s, SM_BOOT_CPU_NR,
+							  GENMASK(SM_BOOT_CPU_NR - 1, 0));
+		report.cache_missing = cache_boot_missing(c, CACHE_BOOT_NR, required);
+		if (report.call_missing || report.stop_missing || report.cache_missing)
+			report.flags |= CACHE_BOOT_MISSING;
+		if (stop->epoch != trace->epoch || cache->epoch != trace->epoch)
+			report.flags |= CACHE_BOOT_STALE;
+		if (stop->duplicate || cache->duplicate)
+			report.flags |= CACHE_BOOT_DUPLICATE;
+		if (!stop->queued)
+			report.flags |= CACHE_BOOT_NOT_QUEUED;
+		if (!trace->ran)
+			report.flags |= CACHE_BOOT_NOT_RUN;
+		/* Arrival may precede the dispatcher's return from queueing. */
+		if (!cache_boot_ordered(t, 0, SM_BOOT_CALL_NR) ||
+		    !cache_boot_ordered(s, SM_BOOT_ARRIVE, SM_BOOT_CPU_NR) ||
+		    !cache_boot_ordered(c, 0, CACHE_BOOT_NR) ||
+		    cache_boot_reversed(s[SM_BOOT_QUEUE_BEGIN], s[SM_BOOT_QUEUE_END]) ||
+		    cache_boot_reversed(s[SM_BOOT_QUEUE_BEGIN], s[SM_BOOT_ARRIVE]) ||
+		    cache_boot_reversed(t[SM_BOOT_DISPATCH_BEGIN], s[SM_BOOT_QUEUE_BEGIN]) ||
+		    cache_boot_reversed(s[SM_BOOT_QUEUE_END], t[SM_BOOT_DISPATCH_END]) ||
+		    cache_boot_reversed(s[SM_BOOT_EXIT], t[SM_BOOT_DONE]) ||
+		    cache_boot_reversed(s[SM_BOOT_FN_BEGIN], c[CACHE_BOOT_ENTER]) ||
+		    cache_boot_reversed(c[CACHE_BOOT_EXIT], s[SM_BOOT_FN_END]) ||
+		    (t[SM_BOOT_CALL_BEGIN] && t[SM_BOOT_CALL_BEGIN] == t[SM_BOOT_CALL_END]))
+			report.flags |= CACHE_BOOT_CLOCK_ORDER;
+		trace_cpuhp_owner_cache_sample(&report, trace, cache);
+	}
+}
+
+static bool cache_aps_init_traced(void)
+{
+	struct stop_machine_boot_trace trace = {
+		.cpu = &cache_boot_stop,
+	};
+	unsigned int cpu;
+	int ret, gate_ret = 0;
+
+	if (!mutex_trylock(&cache_boot_trace_mutex)) {
+		pr_info_once("CPUHP owner cache diagnostics excluded: -EBUSY; using standard rendezvous\n");
+		return false;
+	}
+
+	cpus_read_lock();
+	if (!++cache_boot_trace_epoch)
+		cache_boot_trace_epoch++;
+	trace.epoch = cache_boot_trace_epoch;
+	for_each_online_cpu(cpu) {
+		struct stop_machine_boot_cpu *stop = per_cpu_ptr(trace.cpu, cpu);
+		struct cpuhp_owner_cache_sample *cache = per_cpu_ptr(&cache_boot_sample, cpu);
+
+		memset(stop, 0, sizeof(*stop));
+		memset(cache, 0, sizeof(*cache));
+		stop->epoch = trace.epoch;
+	}
+	ret = stop_machine_boot_cpuslocked(cache_rendezvous_handler, &trace, &trace);
+	if (!trace.ran) {
+		gate_ret = ret;
+		ret = stop_machine_cpuslocked(cache_rendezvous_handler, NULL, cpu_online_mask);
+	}
+	cache_boot_report(&trace, ret, gate_ret);
+	cpus_read_unlock();
+	mutex_unlock(&cache_boot_trace_mutex);
+	return true;
+}
+
 /*
  * Delayed cache initialization for all AP's
  */
@@ -803,7 +978,9 @@ void cache_aps_init(void)
 	if (!memory_caching_control || !get_cache_aps_delayed_init())
 		return;
 
-	stop_machine(cache_rendezvous_handler, NULL, cpu_online_mask);
+	if (!cpuhp_owner_active() || !trace_cpuhp_owner_cache_sample_enabled() ||
+	    !cache_aps_init_traced())
+		stop_machine(cache_rendezvous_handler, NULL, cpu_online_mask);
 	set_cache_aps_delayed_init(false);
 }
 

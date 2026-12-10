@@ -52,6 +52,8 @@ Booting the kernel
    kernel-parameters
    efi-stub
    initrd
+   cpuhp-owner-launch
+   cpuhp-owner-shared
 
 
 Tracking down and identifying problems

@@ -12,11 +12,13 @@
 #include <linux/completion.h>
 #include <linux/cpu.h>
 #include <linux/init.h>
+#include <linux/kernel.h>
 #include <linux/kthread.h>
 #include <linux/export.h>
 #include <linux/percpu.h>
 #include <linux/sched.h>
 #include <linux/stop_machine.h>
+#include <linux/stop_machine_boot.h>
 #include <linux/interrupt.h>
 #include <linux/kallsyms.h>
 #include <linux/smpboot.h>
@@ -172,6 +174,7 @@ struct multi_stop_data {
 	/* Like num_online_cpus(), but hotplug cpu uses us, so we need this. */
 	unsigned int		num_threads;
 	const struct cpumask	*active_cpus;
+	struct stop_machine_boot_trace *boot_trace;
 
 	enum multi_stop_state	state;
 	atomic_t		thread_ack;
@@ -208,6 +211,8 @@ static int multi_cpu_stop(void *data)
 	unsigned long flags;
 	bool is_active;
 
+	stop_machine_boot_cpu_stamp(msdata->boot_trace, cpu, SM_BOOT_ARRIVE);
+
 	/*
 	 * When called from stop_machine_from_inactive_cpu(), irq might
 	 * already be disabled.  Save the state and restore it on exit.
@@ -230,13 +235,23 @@ static int multi_cpu_stop(void *data)
 		if (newstate != curstate) {
 			curstate = newstate;
 			switch (curstate) {
+			case MULTI_STOP_PREPARE:
+				stop_machine_boot_cpu_stamp(msdata->boot_trace, cpu,
+							    SM_BOOT_PREPARED);
+				break;
 			case MULTI_STOP_DISABLE_IRQ:
 				local_irq_disable();
 				hard_irq_disable();
+				stop_machine_boot_cpu_stamp(msdata->boot_trace, cpu,
+							    SM_BOOT_IRQ_OFF);
 				break;
 			case MULTI_STOP_RUN:
+				stop_machine_boot_cpu_stamp(msdata->boot_trace, cpu,
+							    SM_BOOT_FN_BEGIN);
 				if (is_active)
 					err = msdata->fn(msdata->data);
+				stop_machine_boot_cpu_stamp(msdata->boot_trace, cpu,
+							    SM_BOOT_FN_END);
 				break;
 			default:
 				break;
@@ -255,6 +270,7 @@ static int multi_cpu_stop(void *data)
 	} while (curstate != MULTI_STOP_EXIT);
 
 	local_irq_restore(flags);
+	stop_machine_boot_cpu_stamp(msdata->boot_trace, cpu, SM_BOOT_EXIT);
 	return err;
 }
 
@@ -389,11 +405,12 @@ void stop_one_cpu_nowait(unsigned int cpu, cpu_stop_fn_t fn, void *arg,
 
 static bool queue_stop_cpus_work(const struct cpumask *cpumask,
 				 cpu_stop_fn_t fn, void *arg,
-				 struct cpu_stop_done *done)
+				 struct cpu_stop_done *done,
+				 struct stop_machine_boot_trace *boot_trace)
 {
 	struct cpu_stop_work *work;
 	unsigned int cpu;
-	bool queued = false;
+	bool queued = false, enabled;
 
 	/*
 	 * Disable preemption while queueing to avoid getting
@@ -409,25 +426,37 @@ static bool queue_stop_cpus_work(const struct cpumask *cpumask,
 		work->arg = arg;
 		work->done = done;
 		work->caller = _RET_IP_;
-		if (cpu_stop_queue_work(cpu, work))
+		stop_machine_boot_cpu_stamp(boot_trace, cpu, SM_BOOT_QUEUE_BEGIN);
+		enabled = cpu_stop_queue_work(cpu, work);
+		if (boot_trace) {
+			per_cpu_ptr(boot_trace->cpu, cpu)->queued = enabled;
+			stop_machine_boot_cpu_stamp(boot_trace, cpu, SM_BOOT_QUEUE_END);
+		}
+		if (enabled)
 			queued = true;
 	}
 	barrier();
 	stop_cpus_in_progress = false;
+	stop_machine_boot_call_stamp(boot_trace, SM_BOOT_DISPATCH_END);
 	preempt_enable();
 
 	return queued;
 }
 
 static int __stop_cpus(const struct cpumask *cpumask,
-		       cpu_stop_fn_t fn, void *arg)
+		       cpu_stop_fn_t fn, void *arg,
+		       struct stop_machine_boot_trace *boot_trace)
 {
 	struct cpu_stop_done done;
+	bool queued;
 
 	cpu_stop_init_done(&done, cpumask_weight(cpumask));
-	if (!queue_stop_cpus_work(cpumask, fn, arg, &done))
+	stop_machine_boot_call_stamp(boot_trace, SM_BOOT_DISPATCH_BEGIN);
+	queued = queue_stop_cpus_work(cpumask, fn, arg, &done, boot_trace);
+	if (!queued)
 		return -ENOENT;
 	wait_for_completion(&done.completion);
+	stop_machine_boot_call_stamp(boot_trace, SM_BOOT_DONE);
 	return done.ret;
 }
 
@@ -436,6 +465,7 @@ static int __stop_cpus(const struct cpumask *cpumask,
  * @cpumask: cpus to stop
  * @fn: function to execute
  * @arg: argument to @fn
+ * @boot_trace: optional admitted owner-boot diagnostic storage
  *
  * Execute @fn(@arg) on online cpus in @cpumask.  On each target cpu,
  * @fn is run in a process context with the highest priority
@@ -459,13 +489,16 @@ static int __stop_cpus(const struct cpumask *cpumask,
  * @cpumask were offline; otherwise, 0 if all executions of @fn
  * returned 0, any non zero return value if any returned non zero.
  */
-static int stop_cpus(const struct cpumask *cpumask, cpu_stop_fn_t fn, void *arg)
+static int stop_cpus(const struct cpumask *cpumask, cpu_stop_fn_t fn, void *arg,
+		     struct stop_machine_boot_trace *boot_trace)
 {
 	int ret;
 
 	/* static works are used, process one request at a time */
+	stop_machine_boot_call_stamp(boot_trace, SM_BOOT_LOCK_WAIT);
 	mutex_lock(&stop_cpus_mutex);
-	ret = __stop_cpus(cpumask, fn, arg);
+	stop_machine_boot_call_stamp(boot_trace, SM_BOOT_LOCKED);
+	ret = __stop_cpus(cpumask, fn, arg, boot_trace);
 	mutex_unlock(&stop_cpus_mutex);
 	return ret;
 }
@@ -583,14 +616,16 @@ static int __init cpu_stop_init(void)
 }
 early_initcall(cpu_stop_init);
 
-int stop_machine_cpuslocked(cpu_stop_fn_t fn, void *data,
-			    const struct cpumask *cpus)
+static int __stop_machine_cpuslocked(cpu_stop_fn_t fn, void *data,
+				     const struct cpumask *cpus,
+				     struct stop_machine_boot_trace *boot_trace)
 {
 	struct multi_stop_data msdata = {
 		.fn = fn,
 		.data = data,
 		.num_threads = num_online_cpus(),
 		.active_cpus = cpus,
+		.boot_trace = boot_trace,
 	};
 
 	lockdep_assert_cpus_held();
@@ -616,7 +651,34 @@ int stop_machine_cpuslocked(cpu_stop_fn_t fn, void *data,
 
 	/* Set the initial state and stop all online cpus. */
 	set_state(&msdata, MULTI_STOP_PREPARE);
-	return stop_cpus(cpu_online_mask, multi_cpu_stop, &msdata);
+	return stop_cpus(cpu_online_mask, multi_cpu_stop, &msdata, boot_trace);
+}
+
+int stop_machine_cpuslocked(cpu_stop_fn_t fn, void *data,
+			    const struct cpumask *cpus)
+{
+	return __stop_machine_cpuslocked(fn, data, cpus, NULL);
+}
+
+/* Only the admitted owner boot's all-CPU delayed cache rendezvous uses this. */
+int stop_machine_boot_cpuslocked(cpu_stop_fn_t fn, void *data,
+				struct stop_machine_boot_trace *trace)
+{
+	int ret;
+
+	lockdep_assert_cpus_held();
+	if (trace)
+		trace->ran = false;
+	if (!trace || !trace->cpu || !trace->epoch ||
+	    system_state >= SYSTEM_RUNNING || !cpuhp_owner_active() ||
+	    !stop_machine_initialized)
+		return -EOPNOTSUPP;
+
+	trace->ran = true;
+	stop_machine_boot_call_stamp(trace, SM_BOOT_CALL_BEGIN);
+	ret = __stop_machine_cpuslocked(fn, data, cpu_online_mask, trace);
+	stop_machine_boot_call_stamp(trace, SM_BOOT_CALL_END);
+	return ret;
 }
 
 int stop_machine(cpu_stop_fn_t fn, void *data, const struct cpumask *cpus)
@@ -652,7 +714,7 @@ int stop_core_cpuslocked(unsigned int cpu, cpu_stop_fn_t fn, void *data)
 
 	/* Set the initial state and stop all online cpus. */
 	set_state(&msdata, MULTI_STOP_PREPARE);
-	return stop_cpus(smt_mask, multi_cpu_stop, &msdata);
+	return stop_cpus(smt_mask, multi_cpu_stop, &msdata, NULL);
 }
 EXPORT_SYMBOL_GPL(stop_core_cpuslocked);
 #endif
@@ -699,7 +761,7 @@ int stop_machine_from_inactive_cpu(cpu_stop_fn_t fn, void *data,
 	set_state(&msdata, MULTI_STOP_PREPARE);
 	cpu_stop_init_done(&done, num_active_cpus());
 	queue_stop_cpus_work(cpu_active_mask, multi_cpu_stop, &msdata,
-			     &done);
+			     &done, NULL);
 	ret = multi_cpu_stop(&msdata);
 
 	/* Busy wait for completion. */
