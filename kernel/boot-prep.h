@@ -14,7 +14,8 @@ struct boot_prep_assets {
 	struct list_head workers;
 	void __percpu *csd;
 	unsigned int nthreads, nbuffers, nworkers, ncsd;
-	bool tag_kthreads;
+	unsigned int nhandoff_threads, nhandoff_workers, nmiss_threads, nmiss_workers;
+	bool tag_kthreads, audit_kthread_handoff, writer_pinned_roles;
 };
 
 #if defined(CONFIG_HOTPLUG_PARALLEL) && defined(CONFIG_X86_64) && \
@@ -26,9 +27,9 @@ void __init boot_kthprio_stop(void);
 struct boot_prep_assets *cpuhp_boot_assets(unsigned int cpu);
 bool cpuhp_boot_wd_guard(unsigned int cpu);
 void __init workqueue_boot_cohort_unadmit(unsigned int cpu);
-void __init smpboot_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a);
+int __init smpboot_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a);
 void __init smpboot_discard_prefetch(struct boot_prep_assets *a);
-void __init wq_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a);
+int __init wq_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a);
 void __init wq_discard_prefetch(struct boot_prep_assets *a);
 void __init smpcfd_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a);
 void __init smpcfd_discard_prefetch(struct boot_prep_assets *a);

@@ -242,38 +242,48 @@ struct smpboot_prefetch {
 	struct list_head		list;
 	struct smp_hotplug_thread	*ht;
 	struct task_struct		*tsk;
+	unsigned int			slot;
 };
 
 #ifdef HAVE_CPUHP_BOOT_PREFETCH
-void __init smpboot_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a)
+int __init smpboot_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a)
 {
 	struct boot_kthread_key key = { .target = cpu, .kind = BKT_SMPBOOT };
 	struct smpboot_prefetch *p, *next;
 	struct smp_hotplug_thread *ht;
+	int ret = 0;
 	LIST_HEAD(todo);
 
 	/*
 	 * Snapshot the missing registrations, not the tasks. The BP's CPU
 	 * writer pins each ht (unregistration takes cpus_read_lock()) and
-	 * excludes other publishers for this CPU. Don't serialize kthread
-	 * creation for different CPUs on smpboot_threads_lock.
+	 * excludes other publishers for this CPU. An ahead producer is
+	 * joined before the writer is released, so the existing registration
+	 * list is its immutable role catalogue. Other modes keep their lock.
+	 * Neither path holds the registry mutex while creating threads.
 	 */
-	scoped_guard(mutex, &smpboot_threads_lock) {
-		list_for_each_entry(ht, &hotplug_threads, list) {
-			if (!cpumask_test_cpu(cpu, ht->cpumask) || *per_cpu_ptr(ht->store, cpu))
-				continue;
-			p = kmalloc_node(sizeof(*p), GFP_NOWAIT, cpu_to_node(cpu));
-			if (!p)
-				break;
-			p->ht = ht;
-			list_add_tail(&p->list, &todo);
+	if (!a->writer_pinned_roles)
+		mutex_lock(&smpboot_threads_lock);
+	list_for_each_entry(ht, &hotplug_threads, list) {
+		if (!cpumask_test_cpu(cpu, ht->cpumask) || *per_cpu_ptr(ht->store, cpu))
+			continue;
+		p = kmalloc_node(sizeof(*p), GFP_NOWAIT, cpu_to_node(cpu));
+		if (!p) {
+			ret = -ENOMEM;
+			break;
 		}
+		p->ht = ht;
+		list_add_tail(&p->list, &todo);
 	}
+	if (!a->writer_pinned_roles)
+		mutex_unlock(&smpboot_threads_lock);
 
 	list_for_each_entry_safe(p, next, &todo, list) {
-		key.slot++;
+		p->slot = ++key.slot;
 		p->tsk = smpboot_alloc_thread(p->ht, cpu, a->tag_kthreads ? &key : NULL);
 		if (IS_ERR(p->tsk)) {
+			if (!ret)
+				ret = PTR_ERR(p->tsk);
 			list_del(&p->list);
 			kfree(p);
 			continue;
@@ -281,6 +291,7 @@ void __init smpboot_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a)
 		list_move_tail(&p->list, &a->threads);
 		a->nthreads++;
 	}
+	return ret;
 }
 
 void __init smpboot_discard_prefetch(struct boot_prep_assets *a)
@@ -296,7 +307,8 @@ void __init smpboot_discard_prefetch(struct boot_prep_assets *a)
 #endif
 
 static struct task_struct *
-smpboot_take_prefetch(struct boot_prep_assets *a, struct smp_hotplug_thread *ht)
+smpboot_take_prefetch(struct boot_prep_assets *a, struct smp_hotplug_thread *ht,
+		      unsigned int *slot)
 {
 	struct smpboot_prefetch *p;
 
@@ -306,6 +318,7 @@ smpboot_take_prefetch(struct boot_prep_assets *a, struct smp_hotplug_thread *ht)
 		if (p->ht != ht)
 			continue;
 		list_del(&p->list);
+		*slot = p->slot;
 		kfree(p);
 		return tsk;
 	}
@@ -317,17 +330,24 @@ __smpboot_create_thread(struct smp_hotplug_thread *ht, unsigned int cpu,
 			struct boot_prep_assets *a)
 {
 	struct task_struct *tsk;
+	unsigned int slot = 0;
 
 	if (!cpumask_test_cpu(cpu, ht->cpumask) || *per_cpu_ptr(ht->store, cpu))
 		return 0;
 
-	tsk = a ? smpboot_take_prefetch(a, ht) : NULL;
+	tsk = a ? smpboot_take_prefetch(a, ht, &slot) : NULL;
 	if (!tsk) {
+		if (a && a->audit_kthread_handoff)
+			a->nmiss_threads++;
 		tsk = smpboot_alloc_thread(ht, cpu, NULL);
 		if (IS_ERR(tsk))
 			return PTR_ERR(tsk);
 	}
 	*per_cpu_ptr(ht->store, cpu) = tsk;
+	if (a && a->audit_kthread_handoff && slot) {
+		a->nhandoff_threads++;
+		trace_cpuhp_kthread_take(cpu, BKT_SMPBOOT, slot, task_pid_nr(tsk));
+	}
 	if (ht->create) {
 		/*
 		 * Make sure that the task has actually scheduled out

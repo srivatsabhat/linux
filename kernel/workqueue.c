@@ -6980,31 +6980,38 @@ static bool __init wq_boot_needs_first_worker(struct worker_pool *pool)
 		!pool->nr_workers && list_empty(&pool->worklist);
 }
 
-void __init wq_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a)
+int __init wq_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a)
 {
 	struct worker_pool *pool;
+	int ret = 0;
 
 	if (!wq_online || wq_topo_initialized || cpu_online(cpu))
-		return;
+		return -EAGAIN;
 
 	/* Only the permanent, threaded pools for this offline CPU. */
 	for_each_cpu_worker_pool(pool, cpu) {
 		struct boot_kthread_key key = wq_boot_key(pool);
 		struct worker *worker;
 
-		if (!wq_boot_needs_first_worker(pool) || ida_exists(&pool->worker_ida, 0))
+		if (!wq_boot_needs_first_worker(pool) || ida_exists(&pool->worker_ida, 0)) {
+			if (!READ_ONCE(pool->nr_workers))
+				ret = -EAGAIN;
 			continue;
+		}
 		/*
 		 * Name the first worker, but don't reserve its ID or touch
 		 * the pool. PREPARE will check that ID 0 is still available.
 		 */
 		worker = alloc_pool_worker(pool, 0, true, a->tag_kthreads ? &key : NULL);
-		if (!worker)
+		if (!worker) {
+			ret = -ENOMEM;
 			continue;
+		}
 		worker->pool = pool;	/* private lookup key, not attached */
 		list_add_tail(&worker->node, &a->workers);
 		a->nworkers++;
 	}
+	return ret;
 }
 
 void __init wq_discard_prefetch(struct boot_prep_assets *a)
@@ -7036,6 +7043,11 @@ static bool wq_start_prefetched_worker(struct boot_prep_assets *a, struct worker
 		if (ida_alloc_max(&pool->worker_ida, 0, GFP_KERNEL) < 0)
 			break;
 		list_del_init(&worker->node);
+		if (a->audit_kthread_handoff) {
+			a->nhandoff_workers++;
+			trace_cpuhp_kthread_take(key.target, key.kind, key.slot,
+						 task_pid_nr(worker->task));
+		}
 		attach_and_start_worker(pool, worker, a->tag_kthreads ? &key : NULL);
 		return true;
 	}
@@ -7054,6 +7066,8 @@ int workqueue_prepare_cpu(unsigned int cpu)
 			continue;
 		if (a && wq_start_prefetched_worker(a, pool))
 			continue;
+		if (a && a->audit_kthread_handoff)
+			a->nmiss_workers++;
 		if (!create_worker(pool)) {
 			ret = -ENOMEM;
 			break;

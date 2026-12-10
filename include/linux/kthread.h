@@ -124,6 +124,10 @@ bool boot_kthread_creators_requested(void);
 int boot_kthread_creators_begin(void);
 void boot_kthread_creators_end(void);
 void boot_kthread_creator_online(unsigned int cpu);
+/* pull() reserves at most one bundle; wake after reservation, stop before free. */
+int boot_kthread_supply_start(bool (*pull)(void *), void *data);
+void boot_kthread_supply_stop(void);
+void boot_kthread_supply_wake(void);
 void kthread_parkme(void);
 #define kthread_exit(result) do_exit(result)
 void kthread_complete_and_exit(struct completion *, long) __noreturn;

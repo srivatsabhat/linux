@@ -48,6 +48,15 @@ enum cpuhp_owner_reason {
 	CPUHP_OWNER_ARCH_FAILED,
 	CPUHP_OWNER_AP_FAILED,
 };
+
+enum cpuhp_kthread_ahead_edge {
+	CPUHP_AHEAD_BUILD = 1,
+	CPUHP_AHEAD_READY,
+	CPUHP_AHEAD_NEED,
+	CPUHP_AHEAD_ADOPT,
+	CPUHP_AHEAD_DEMAND,
+	CPUHP_AHEAD_DROP,
+};
 #endif
 
 #if !defined(_TRACE_CPUHP_OWNER_H) || defined(TRACE_HEADER_MULTI_READ)
@@ -97,6 +106,36 @@ TRACE_EVENT(cpuhp_owner,
 		  __entry->epoch, __entry->actor, __entry->owner, __entry->target,
 		  __entry->role, __entry->edge, __entry->reason, __entry->shard,
 		  __entry->depth, __entry->ready, __entry->seq, __entry->result)
+);
+
+TRACE_EVENT(cpuhp_kthread_ahead,
+	TP_PROTO(unsigned int epoch, unsigned int target, unsigned int edge,
+		 unsigned int producer_cpu, int producer_pid, unsigned int threads,
+		 unsigned int workers, unsigned int before_claim),
+	TP_ARGS(epoch, target, edge, producer_cpu, producer_pid, threads, workers, before_claim),
+	TP_STRUCT__entry(
+		__field(unsigned int, epoch)
+		__field(unsigned int, target)
+		__field(unsigned int, edge)
+		__field(unsigned int, producer_cpu)
+		__field(int, producer_pid)
+		__field(unsigned int, threads)
+		__field(unsigned int, workers)
+		__field(unsigned int, before_claim)
+	),
+	TP_fast_assign(
+		__entry->epoch = epoch;
+		__entry->target = target;
+		__entry->edge = edge;
+		__entry->producer_cpu = producer_cpu;
+		__entry->producer_pid = producer_pid;
+		__entry->threads = threads;
+		__entry->workers = workers;
+		__entry->before_claim = before_claim;
+	),
+	TP_printk("version=1 epoch=%u target=%u edge=%u producer_cpu=%u producer_pid=%d threads=%u workers=%u before_claim=%u",
+		  __entry->epoch, __entry->target, __entry->edge, __entry->producer_cpu,
+		  __entry->producer_pid, __entry->threads, __entry->workers, __entry->before_claim)
 );
 
 #endif /* _TRACE_CPUHP_OWNER_H */

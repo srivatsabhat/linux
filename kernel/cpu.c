@@ -2615,6 +2615,7 @@ early_param("cpuhp.rowflow", parse_rowflow);
 
 static bool onekick_requested __initdata;
 static bool owner_launch_requested __initdata;
+static bool kthread_ahead_requested __initdata;
 static bool owner_shared_requested __ro_after_init;
 static bool owner_boot_active __ro_after_init;
 static bool owner_episode_active __ro_after_init;
@@ -2631,6 +2632,8 @@ bool cpuhp_owner_shared(void)
 
 static bool __init onekick_decline(const char *why)
 {
+	if (kthread_ahead_requested)
+		pr_info("CPUHP kthread ahead declined: %s\n", why);
 	if (owner_launch_requested)
 		pr_info("CPUHP owner declined before launch: %s\n", why);
 	else if (onekick_requested)
@@ -2649,6 +2652,12 @@ static int __init parse_owner_launch(char *arg)
 	return arg ? kstrtobool(arg, &owner_launch_requested) : -EINVAL;
 }
 early_param("cpuhp.owner_launch", parse_owner_launch);
+
+static int __init parse_kthread_ahead(char *arg)
+{
+	return arg ? kstrtobool(arg, &kthread_ahead_requested) : -EINVAL;
+}
+early_param("cpuhp.kthread_ahead", parse_kthread_ahead);
 
 static int __init parse_owner_shared(char *arg)
 {
@@ -2741,6 +2750,7 @@ struct boot_stage {
 	unsigned int nr_rings, cpu, owner, helper_group, useful_seq;
 	unsigned int *terminal;
 	bool queued, useful, before_terminal, misplaced, prep_undo;
+	bool roles_ready;
 };
 
 struct boot_stage_stats {
@@ -2790,6 +2800,23 @@ struct boot_owner_target {
 	bool eligible, claimed, full, pre_failed, ap_failed, undone;
 };
 
+enum boot_ahead_state {
+	AHEAD_EMPTY, AHEAD_BUILDING, AHEAD_READY, AHEAD_FAILED,
+	AHEAD_DEMAND, AHEAD_ADOPTED, AHEAD_DROPPED,
+};
+
+/* Bound speculative assets, not the number of owners or native requests. */
+#define CPUHP_KTHREAD_AHEAD_MAX 8
+
+struct boot_ahead {
+	struct boot_prep_assets assets;
+	struct completion done;
+	enum boot_ahead_state state;
+	unsigned int epoch, producer_cpu, threads, workers;
+	int producer_pid, error;
+	bool before_claim, built, adopted, waited, demand, discarded;
+};
+
 struct boot_owner_worker {
 	struct work_struct work;
 	struct boot_owner *boot;
@@ -2805,10 +2832,18 @@ struct boot_owner {
 	struct boot_owner_shard *shards;
 	struct boot_owner_worker *workers;
 	struct boot_owner_target *targets;
+	struct boot_ahead *ahead;
 	unsigned int nr_shards, epoch;
-	atomic_t trace_ready;
-	bool arch, creators, diagnostic;
+	atomic_t trace_ready, ahead_used, ahead_empty;
+	bool arch, creators, diagnostic, supplying;
 };
+
+static void owner_ahead_wake(struct boot_owner *b)
+{
+	if (READ_ONCE(b->supplying) && atomic_read(&b->ahead_empty) &&
+	    atomic_read(&b->ahead_used) < CPUHP_KTHREAD_AHEAD_MAX)
+		boot_kthread_supply_wake();
+}
 
 static void owner_event(struct boot_owner *b, unsigned int target, unsigned int owner,
 			unsigned int role, unsigned int edge, unsigned int reason,
@@ -2883,9 +2918,12 @@ static void owner_publish(struct boot_owner *b, unsigned int cpu,
 	t->eligible = true;
 	list_add_tail(&t->ready, &s->ready);
 	s->depth++;
+	if (b->ahead)
+		atomic_inc(&b->ahead_empty);
 	owner_event(b, cpu, nr_cpu_ids, role, CPUHP_OWNER_ELIGIBLE, reason,
 		    t->shard, s->depth, 0);
 	raw_spin_unlock_irqrestore(&s->lock, flags);
+	owner_ahead_wake(b);
 }
 
 /* A queued/running owner is a lifetime contributor before work is exposed. */
@@ -2949,6 +2987,223 @@ static void __init owner_prepare_mark(struct boot_stage *s, bool enter, int ret)
 	owner_target_event(s->owned, s->cpu, CPUHP_OWNER_WORKER,
 			   enter ? CPUHP_OWNER_PREPARE : CPUHP_OWNER_PREPARED,
 			   ret ? CPUHP_OWNER_PREPARE_FAILED : CPUHP_OWNER_NONE, ret);
+}
+
+static void owner_ahead_event(unsigned int cpu, unsigned int edge, struct boot_ahead *a)
+{
+	trace_cpuhp_kthread_ahead(a->epoch, cpu, edge, a->producer_cpu, a->producer_pid,
+				 a->threads, a->workers, a->before_claim);
+}
+
+static bool __init owner_ahead_pull(void *data)
+{
+	struct boot_owner *b = data;
+	struct boot_owner_target *t = NULL, *next;
+	struct boot_ahead *a;
+	unsigned int local = cpu_to_node(raw_smp_processor_id()), i;
+	unsigned long flags;
+	int ret, workers_ret;
+
+	if (!atomic_read(&b->ahead_empty) ||
+	    !atomic_add_unless(&b->ahead_used, 1, CPUHP_KTHREAD_AHEAD_MAX))
+		return false;
+	for (i = 0; i < b->nr_shards; i++) {
+		struct boot_owner_shard *s = &b->shards[(local + i) % b->nr_shards];
+
+		raw_spin_lock_irqsave(&s->lock, flags);
+		list_for_each_entry(next, &s->ready, ready) {
+			a = &b->ahead[next->cpu];
+			if (a->state != AHEAD_EMPTY)
+				continue;
+			t = next;
+			atomic_dec(&b->ahead_empty);
+			a->state = AHEAD_BUILDING;
+			a->epoch = b->epoch;
+			a->producer_cpu = raw_smp_processor_id();
+			a->producer_pid = task_pid_nr(current);
+			owner_ahead_event(t->cpu, CPUHP_AHEAD_BUILD, a);
+			break;
+		}
+		raw_spin_unlock_irqrestore(&s->lock, flags);
+		if (t)
+			break;
+	}
+	if (!t) {
+		atomic_dec(&b->ahead_used);
+		/* Publication may have observed this temporarily occupied credit. */
+		owner_ahead_wake(b);
+		return false;
+	}
+	/* Chain one useful peer after reserving, not after an empty callback. */
+	owner_ahead_wake(b);
+	a = &b->ahead[t->cpu];
+	a->assets.writer_pinned_roles = true;
+	ret = smpboot_prefetch_cpu(t->cpu, &a->assets);
+	workers_ret = wq_prefetch_cpu(t->cpu, &a->assets);
+	if (!ret)
+		ret = workers_ret;
+	raw_spin_lock_irqsave(&b->shards[t->shard].lock, flags);
+	if (a->producer_cpu != raw_smp_processor_id() || a->producer_pid != task_pid_nr(current))
+		panic("CPUHP kthread ahead: producer moved during CPU%u bundle", t->cpu);
+	a->threads = list_count_nodes(&a->assets.threads);
+	a->workers = list_count_nodes(&a->assets.workers);
+	a->error = ret;
+	if (ret) {
+		a->state = AHEAD_FAILED;
+	} else {
+		a->built = true;
+		a->before_claim = !t->claimed;
+		a->state = AHEAD_READY;
+		owner_ahead_event(t->cpu, CPUHP_AHEAD_READY, a);
+	}
+	raw_spin_unlock_irqrestore(&b->shards[t->shard].lock, flags);
+	/* The creator callback retains its own lifetime until after this handoff. */
+	complete(&a->done);
+	return true;
+}
+
+static int __init owner_ahead_get(struct boot_stage *s)
+{
+	struct boot_owner *b = s->owned;
+	struct boot_owner_target *t = &b->targets[s->cpu];
+	struct boot_ahead *a = &b->ahead[s->cpu];
+	unsigned long flags;
+	int ret;
+
+again:
+	raw_spin_lock_irqsave(&b->shards[t->shard].lock, flags);
+	if (a->state == AHEAD_BUILDING) {
+		if (a->waited)
+			panic("CPUHP kthread ahead: repeated CPU%u role wait", s->cpu);
+		a->waited = true;
+		owner_ahead_event(s->cpu, CPUHP_AHEAD_NEED, a);
+		raw_spin_unlock_irqrestore(&b->shards[t->shard].lock, flags);
+		if (!wait_for_completion_timeout(&a->done, 30 * HZ))
+			panic("CPUHP kthread ahead: CPU%u roles unconfirmed; not retrying", s->cpu);
+		goto again;
+	}
+	if (a->state == AHEAD_DEMAND) {
+		raw_spin_unlock_irqrestore(&b->shards[t->shard].lock, flags);
+		return 0;
+	}
+	if (a->state == AHEAD_FAILED) {
+		ret = a->error;
+		raw_spin_unlock_irqrestore(&b->shards[t->shard].lock, flags);
+		return ret;
+	}
+	if (a->state != AHEAD_READY || !list_empty(&s->assets.threads) ||
+	    !list_empty(&s->assets.workers))
+		panic("CPUHP kthread ahead: invalid CPU%u inventory adoption", s->cpu);
+	list_splice_init(&a->assets.threads, &s->assets.threads);
+	list_splice_init(&a->assets.workers, &s->assets.workers);
+	s->assets.nthreads = a->threads;
+	s->assets.nworkers = a->workers;
+	s->roles_ready = true;
+	a->adopted = true;
+	a->state = AHEAD_ADOPTED;
+	owner_ahead_event(s->cpu, CPUHP_AHEAD_ADOPT, a);
+	atomic_dec(&b->ahead_used);
+	raw_spin_unlock_irqrestore(&b->shards[t->shard].lock, flags);
+	owner_ahead_wake(b);
+	return 0;
+}
+
+static void __init owner_ahead_demand(struct boot_stage *s, int error)
+{
+	struct boot_owner *b = s->owned;
+	struct boot_ahead *a = &b->ahead[s->cpu];
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&b->shards[b->targets[s->cpu].shard].lock, flags);
+	a->threads = list_count_nodes(&s->assets.threads);
+	a->workers = list_count_nodes(&s->assets.workers);
+	a->demand = true;
+	a->error = error;
+	owner_ahead_event(s->cpu, CPUHP_AHEAD_DEMAND, a);
+	raw_spin_unlock_irqrestore(&b->shards[b->targets[s->cpu].shard].lock, flags);
+}
+
+static void __init owner_ahead_stop(struct boot_owner *b, const struct cpumask *intended)
+{
+	unsigned int cpu;
+
+	if (!b->ahead)
+		return;
+	if (READ_ONCE(b->supplying)) {
+		WRITE_ONCE(b->supplying, false);
+		boot_kthread_supply_stop();
+	}
+	/* Stop joins suppliers and their children, independently of owner refs. */
+	for_each_cpu(cpu, intended) {
+		struct boot_ahead *a = &b->ahead[cpu];
+
+		if (a->state == AHEAD_BUILDING)
+			panic("CPUHP kthread ahead: CPU%u supplier survived stop", cpu);
+		if (a->state == AHEAD_READY || a->state == AHEAD_FAILED) {
+			smpboot_discard_prefetch(&a->assets);
+			wq_discard_prefetch(&a->assets);
+			a->discarded = a->built;
+			a->state = AHEAD_DROPPED;
+			owner_ahead_event(cpu, CPUHP_AHEAD_DROP, a);
+			atomic_dec(&b->ahead_used);
+		}
+		a->assets.writer_pinned_roles = false;
+	}
+	if (atomic_read(&b->ahead_used))
+		panic("CPUHP kthread ahead: inventory references survived drain");
+}
+
+static void __init owner_ahead_finish(struct boot_owner *b, const struct cpumask *intended)
+{
+	struct {
+		unsigned int built, adopted, before_claim, waited, demand, discarded;
+		unsigned int threads, workers, taken_threads, taken_workers;
+		unsigned int slow_threads, slow_workers;
+		unsigned int expected_threads, expected_workers;
+		bool incomplete;
+	} c = {};
+	unsigned int cpu;
+
+	if (!b->ahead)
+		return;
+	for_each_cpu(cpu, intended) {
+		struct boot_ahead *a = &b->ahead[cpu];
+		struct boot_prep_assets *assets = &b->ctx->stages[cpu].assets;
+
+		c.built += a->built;
+		c.adopted += a->adopted;
+		c.before_claim += a->adopted && a->before_claim;
+		c.waited += a->waited;
+		c.demand += a->demand;
+		c.discarded += a->discarded;
+		c.threads += a->threads;
+		c.workers += a->workers;
+		c.incomplete |= !!a->error;
+		if (a->adopted || a->demand) {
+			c.expected_threads += a->threads;
+			c.expected_workers += a->workers;
+		}
+		c.taken_threads += assets->nhandoff_threads;
+		c.taken_workers += assets->nhandoff_workers;
+		c.slow_threads += assets->nmiss_threads;
+		c.slow_workers += assets->nmiss_workers;
+	}
+	pr_info("CPUHP kthread handoffs: threads=%u workers=%u slow_threads=%u slow_workers=%u\n",
+		c.taken_threads, c.taken_workers, c.slow_threads, c.slow_workers);
+	if (c.incomplete) {
+		pr_info("CPUHP kthread ahead incomplete: required role allocation failed\n");
+		return;
+	}
+	if (c.built != c.adopted + c.discarded ||
+	    (cpumask_weight(&b->run->full) == cpumask_weight(intended) + 1 &&
+	     c.adopted + c.demand != cpumask_weight(intended)))
+		panic("CPUHP kthread ahead: inconsistent target inventory reduction");
+	pr_info("CPUHP kthread ahead: version=1 intended=%u built=%u adopted=%u before_claim=%u waited=%u demand=%u discarded=%u threads=%u workers=%u\n",
+		cpumask_weight(intended), c.built, c.adopted, c.before_claim, c.waited,
+		c.demand, c.discarded, c.threads, c.workers);
+	if (!c.before_claim || c.slow_threads || c.slow_workers ||
+	    c.taken_threads != c.expected_threads || c.taken_workers != c.expected_workers)
+		pr_info("CPUHP kthread ahead held: advance or typed handoff proof incomplete\n");
 }
 
 enum row_action {
@@ -3194,6 +3449,8 @@ static void __init boot_stage_work(struct work_struct *work)
 	struct boot_stage *s = container_of(work, struct boot_stage, work);
 	struct boot_prep_assets *a = &s->assets;
 	unsigned int cpu = s->cpu;
+	bool ahead = s->owned && s->owned->ahead;
+	int ret = 0, workers_ret = 0;
 
 	/* Stage private assets before the optional control-side state walk. */
 	migrate_disable();
@@ -3204,10 +3461,24 @@ static void __init boot_stage_work(struct work_struct *work)
 	}
 	trace_cpuhp_ready_stage(cpu, true, 0, 0, 0, 0);
 	trace_cpuhp_stage_part(cpu, 0);
-	smpboot_prefetch_cpu(cpu, a);
+	if (ahead) {
+		ret = owner_ahead_get(s);
+		if (ret)
+			goto roles_failed;
+	}
+	if (!s->roles_ready)
+		ret = smpboot_prefetch_cpu(cpu, a);
 	trace_cpuhp_stage_part(cpu, 1);
-	wq_prefetch_cpu(cpu, a);
+	if (!s->roles_ready)
+		workers_ret = wq_prefetch_cpu(cpu, a);
 	trace_cpuhp_stage_part(cpu, 2);
+	if (ahead && !s->roles_ready) {
+		if (!ret)
+			ret = workers_ret;
+		owner_ahead_demand(s, ret);
+		if (ret)
+			goto roles_failed;
+	}
 	smpcfd_prefetch_cpu(cpu, a);
 	trace_cpuhp_stage_part(cpu, 3);
 #ifdef CONFIG_HYPERV
@@ -3230,6 +3501,10 @@ static void __init boot_stage_work(struct work_struct *work)
 		/* Read-only on remote CPUs. The BP closes this group's helper window once. */
 		s->before_terminal = !smp_load_acquire(s->terminal);
 	}
+	goto out;
+roles_failed:
+	s->prep_ret = ret;
+	trace_cpuhp_ready_stage(cpu, false, a->nthreads, a->nbuffers, a->nworkers, a->ncsd);
 out:
 	if (s->flow) {
 		stageflow_event(s, STAGE_READY);
@@ -4525,27 +4800,54 @@ static bool __init ctrlprep_callbacks_ok(void)
 	return true;
 }
 
+static bool owner_ahead_matches(struct boot_owner *b, struct boot_owner_target *t,
+				enum boot_ahead_state wanted)
+{
+	/* The final unfiltered pass cannot miss BUILDING -> READY transitions. */
+	return !b->ahead || wanted == AHEAD_BUILDING || b->ahead[t->cpu].state == wanted;
+}
+
 static struct boot_owner_target *__init
-owner_take(struct boot_owner_worker *w, unsigned int shard, unsigned int preferred)
+owner_take(struct boot_owner_worker *w, unsigned int shard, unsigned int preferred,
+	   enum boot_ahead_state wanted)
 {
 	struct boot_owner *b = w->boot;
 	struct boot_owner_shard *s = &b->shards[shard];
-	struct boot_owner_target *t = NULL;
+	struct boot_owner_target *t = NULL, *next;
 	unsigned int reason;
 	unsigned long flags;
 
 	raw_spin_lock_irqsave(&s->lock, flags);
 	if (preferred < nr_cpu_ids) {
-		if (b->targets[preferred].eligible)
+		if (b->targets[preferred].eligible &&
+		    owner_ahead_matches(b, &b->targets[preferred], wanted))
 			t = &b->targets[preferred];
-	} else if (!list_empty(&s->ready)) {
-		t = list_first_entry(&s->ready, struct boot_owner_target, ready);
+	} else {
+		list_for_each_entry(next, &s->ready, ready) {
+			if (owner_ahead_matches(b, next, wanted)) {
+				t = next;
+				break;
+			}
+		}
 	}
 	if (t) {
 		list_del_init(&t->ready);
 		t->eligible = false;
 		t->claimed = true;
 		t->owner = w->cpu;
+		if (b->ahead) {
+			struct boot_ahead *a = &b->ahead[t->cpu];
+
+			/* The same lock publishes complete READY and commits CLAIM. */
+			a->before_claim = a->state == AHEAD_READY;
+			if (a->state == AHEAD_EMPTY) {
+				atomic_dec(&b->ahead_empty);
+				a->state = AHEAD_DEMAND;
+				a->epoch = b->epoch;
+				a->producer_cpu = w->cpu;
+				a->producer_pid = task_pid_nr(current);
+			}
+		}
 		s->depth--;
 		w->claims++;
 		if (preferred < nr_cpu_ids) {
@@ -4567,20 +4869,25 @@ owner_take(struct boot_owner_worker *w, unsigned int shard, unsigned int preferr
 
 static struct boot_owner_target *__init owner_claim(struct boot_owner_worker *w)
 {
+	static const enum boot_ahead_state priority[] = {
+		AHEAD_READY, AHEAD_EMPTY, AHEAD_BUILDING,
+	};
 	struct boot_owner *b = w->boot;
 	struct boot_owner_target *t;
 	unsigned int child = b->ctx->pub[w->cpu].child;
-	unsigned int local = cpu_to_node(w->cpu), i;
+	unsigned int local = cpu_to_node(w->cpu), i, pass;
 
-	if (child < nr_cpu_ids) {
-		t = owner_take(w, b->targets[child].shard, child);
-		if (t)
-			return t;
-	}
-	for (i = 0; i < b->nr_shards; i++) {
-		t = owner_take(w, (local + i) % b->nr_shards, nr_cpu_ids);
-		if (t)
-			return t;
+	for (pass = 0; pass < (b->ahead ? ARRAY_SIZE(priority) : 1); pass++) {
+		if (child < nr_cpu_ids) {
+			t = owner_take(w, b->targets[child].shard, child, priority[pass]);
+			if (t)
+				return t;
+		}
+		for (i = 0; i < b->nr_shards; i++) {
+			t = owner_take(w, (local + i) % b->nr_shards, nr_cpu_ids, priority[pass]);
+			if (t)
+				return t;
+		}
 	}
 	owner_event(b, nr_cpu_ids, w->cpu, CPUHP_OWNER_WORKER, CPUHP_OWNER_EMPTY,
 		    CPUHP_OWNER_NO_READY, local, UINT_MAX, 0);
@@ -4604,6 +4911,7 @@ static void __init owner_launch(struct boot_owner_worker *w,
 	s->ctrl = run->prep;
 	s->owned = b;
 	s->assets.tag_kthreads = boot_kthread_creators_requested() || trace_cpuhp_kthread_enabled();
+	s->assets.audit_kthread_handoff = !!b->ahead;
 	if (t->parent < nr_cpu_ids &&
 	    (!cpumask_test_cpu(t->parent, &run->full) ||
 	     !cpu_online(t->parent) || !cpu_active(t->parent) ||
@@ -4734,6 +5042,13 @@ static struct boot_owner *__init owner_alloc(struct boot_ready *ctx,
 	b->targets = kcalloc(nr_cpu_ids, sizeof(*b->targets), GFP_KERNEL);
 	if (!b->shards || !b->workers || !b->targets)
 		goto failed;
+	if (kthread_ahead_requested) {
+		b->ahead = kcalloc(nr_cpu_ids, sizeof(*b->ahead), GFP_KERNEL);
+		if (!b->ahead)
+			goto failed;
+		atomic_set(&b->ahead_used, 0);
+		atomic_set(&b->ahead_empty, 0);
+	}
 	for (i = 0; i < b->nr_shards; i++) {
 		raw_spin_lock_init(&b->shards[i].lock);
 		INIT_LIST_HEAD(&b->shards[i].ready);
@@ -4751,11 +5066,21 @@ static struct boot_owner *__init owner_alloc(struct boot_ready *ctx,
 		t->parent = nr_cpu_ids;
 		t->shard = cpu_to_node(cpu);
 		INIT_LIST_HEAD(&t->ready);
+		if (b->ahead) {
+			struct boot_ahead *a = &b->ahead[cpu];
+
+			INIT_LIST_HEAD(&a->assets.threads);
+			INIT_LIST_HEAD(&a->assets.workers);
+			INIT_LIST_HEAD(&a->assets.buffers);
+			a->assets.tag_kthreads = true;
+			init_completion(&a->done);
+		}
 		if (cpumask_test_cpu(cpu, intended) && !topology_is_primary_thread(cpu))
 			t->parent = topology_get_primary_thread(cpu);
 	}
 	return b;
 failed:
+	kfree(b->ahead);
 	kfree(b->targets);
 	kfree(b->workers);
 	kfree(b->shards);
@@ -4785,6 +5110,22 @@ static void __init owner_epoch(struct boot_ready *ctx, struct onekick_run *run,
 	for_each_cpu(cpu, &run->eligible)
 		owner_publish(b, cpu, CPUHP_OWNER_COORDINATOR, reason);
 	cpumask_clear(&run->eligible);
+	if (b->ahead && reason != CPUHP_OWNER_FIRST_SMT) {
+		int ret;
+
+		if (!ctrlprep_callbacks_ok())
+			panic("CPUHP kthread ahead: callback admission changed before main epoch");
+		/* A creator may reserve its first target before start() returns. */
+		WRITE_ONCE(b->supplying, true);
+		ret = boot_kthread_supply_start(owner_ahead_pull, b);
+		if (ret) {
+			WRITE_ONCE(b->supplying, false);
+			panic("CPUHP kthread ahead: supply admission failed (%d); not retrying",
+			      ret);
+		}
+		pr_info("CPUHP kthread ahead admitted: version=1 unadopted_limit=%u\n",
+			CPUHP_KTHREAD_AHEAD_MAX);
+	}
 	for_each_cpu(cpu, &run->batch) {
 		if (cpu == bp || !owner_register(b, cpu, CPUHP_OWNER_COORDINATOR, reason))
 			continue;
@@ -4803,8 +5144,11 @@ static void __init owner_epoch(struct boot_ready *ctx, struct onekick_run *run,
 	}
 	/* Zero references closes recruitment; also join callbacks still returning. */
 	flush_workqueue(ctx->send_wq);
+	owner_ahead_stop(b, intended);
 	if (owner_ready(b))
 		panic("CPUHP owner: eligible work survived the final lifetime reference");
+	if (b->ahead && atomic_read(&b->ahead_empty))
+		panic("CPUHP kthread ahead: unassigned EMPTY roles survived drain");
 	if (b->diagnostic && atomic_read(&b->trace_ready))
 		panic("CPUHP owner: nonzero diagnostic ready count after drain");
 	for_each_cpu(cpu, intended) {
@@ -4884,12 +5228,14 @@ static void __init owner_finish(struct boot_owner *b, const struct cpumask *inte
 	pr_info("CPUHP owner mechanisms: workers=%u exits=%u helpers=%u bp_work=%u own_core=%u local=%u stolen=%u bp_approvals=0 joins=0 requeues=0 refs=%d ready=0\n",
 		c.entered, c.exited, c.helpers, b->workers[get_boot_cpu_id()].claims,
 		c.own_core, c.local, c.stolen, atomic_read(&b->run->outstanding));
+	owner_ahead_finish(b, intended);
 }
 
 static void __init owner_free(struct boot_owner *b)
 {
 	if (!b)
 		return;
+	kfree(b->ahead);
 	kfree(b->targets);
 	kfree(b->workers);
 	kfree(b->shards);
@@ -5143,6 +5489,11 @@ static bool __init onekick_boot(struct boot_ready *ctx, unsigned int max_cpus)
 			onekick_requested, ctrlprep_requested, stageflow_requested,
 			kthprio_requested, owner_shared_requested,
 			boot_kthread_creators_requested());
+	if (kthread_ahead_requested &&
+	    (!owner_launch_requested || !boot_kthread_creators_requested())) {
+		pr_info("CPUHP kthread ahead declined: requires owner launch and positive creator pool\n");
+		return false;
+	}
 	if (!onekick_requested) {
 		if (owner_launch_requested)
 			onekick_decline("owner launch requires single-kick");
@@ -5468,7 +5819,7 @@ static bool __init cpuhp_ready_boot(unsigned int max_cpus)
 	}
 	kthread_init_work(&ctx.work, boot_ready_finish);
 	handled = onekick_boot(&ctx, max_cpus);
-	if (handled || owner_launch_requested) {
+	if (handled || owner_launch_requested || kthread_ahead_requested) {
 		if (!handled)
 			pr_info("CPUHP owner: version=1 admitted=0; using ordinary bring-up\n");
 		WRITE_ONCE(cpuhp_boot_pipeline, false);

@@ -20,6 +20,10 @@ enum boot_creator_request_edge {
 	BCR_PROBE, BCR_CANCEL,
 };
 
+enum boot_creator_supply_edge {
+	BCS_START = 1, BCS_PULL, BCS_RETURN, BCS_STOP, BCS_DRAINED,
+};
+
 struct boot_creator_request_trace {
 	unsigned int target, kind, slot, issuer_cpu, creator;
 	int creator_cpu, node;
@@ -29,6 +33,11 @@ struct boot_creator_request_trace {
 struct boot_creator_pool_trace {
 	unsigned int nr, placed, pending, inflight, active, peak;
 	unsigned int submitted, completed, failed, cancelled, remote;
+};
+
+struct boot_creator_supply_trace {
+	unsigned int nr, running, inflight, calls, progress, inline_forks, steals, errors;
+	unsigned long generation;
 };
 
 #endif
@@ -146,6 +155,65 @@ TRACE_EVENT(boot_kthread_request,
 		  __entry->actor, __entry->actor_cpu, __entry->child,
 		  __entry->child_parent, __entry->request.node, __entry->hint,
 		  __entry->affinity_ok, __entry->ret)
+);
+
+TRACE_EVENT(boot_kthread_reassign,
+
+	TP_PROTO(const struct boot_creator_request_trace *request,
+		 unsigned int old_creator, pid_t old_pid),
+
+	TP_ARGS(request, old_creator, old_pid),
+
+	TP_STRUCT__entry(
+		__field_struct(struct boot_creator_request_trace, request)
+		__field(unsigned int, old_creator)
+		__field(pid_t, old_pid)
+	),
+
+	TP_fast_assign(
+		__entry->request = *request;
+		__entry->old_creator = old_creator;
+		__entry->old_pid = old_pid;
+	),
+
+	TP_printk("version=1 target=%u kind=%u slot=%u issuer=%d old_creator=%u old_pid=%d creator=%u creator_pid=%d creator_cpu=%d creator_parent=%d",
+		  __entry->request.target, __entry->request.kind, __entry->request.slot,
+		  __entry->request.issuer_pid, __entry->old_creator, __entry->old_pid,
+		  __entry->request.creator, __entry->request.creator_pid,
+		  __entry->request.creator_cpu, __entry->request.creator_parent)
+);
+
+TRACE_EVENT(boot_kthread_supply,
+
+	TP_PROTO(unsigned int edge, const struct boot_creator_supply_trace *supply,
+		 unsigned int slot, int ret),
+
+	TP_ARGS(edge, supply, slot, ret),
+
+	TP_STRUCT__entry(
+		__field(unsigned int, edge)
+		__field_struct(struct boot_creator_supply_trace, supply)
+		__field(unsigned int, slot)
+		__field(pid_t, actor)
+		__field(int, actor_cpu)
+		__field(int, ret)
+	),
+
+	TP_fast_assign(
+		__entry->edge = edge;
+		__entry->supply = *supply;
+		__entry->slot = slot;
+		__entry->actor = task_pid_nr(current);
+		__entry->actor_cpu = raw_smp_processor_id();
+		__entry->ret = ret;
+	),
+
+	TP_printk("version=1 edge=%u slot=%u actor=%d actor_cpu=%d nr=%u running=%u inflight=%u calls=%u progress=%u inline=%u steals=%u errors=%u generation=%lu ret=%d",
+		  __entry->edge, __entry->slot, __entry->actor, __entry->actor_cpu,
+		  __entry->supply.nr, __entry->supply.running, __entry->supply.inflight,
+		  __entry->supply.calls, __entry->supply.progress,
+		  __entry->supply.inline_forks, __entry->supply.steals,
+		  __entry->supply.errors, __entry->supply.generation, __entry->ret)
 );
 
 #endif /* _TRACE_BOOT_KTHREAD_CREATORS_H */

@@ -24,6 +24,14 @@ unchanged. ``cpuhp.boot_creators=N`` is a separate, default-zero opt-in managed
 by the boot creator implementation; ``cpuhp.owner_shared=1`` is another
 default-off selector. Neither makes a declined owner run an owner treatment.
 
+``cpuhp.kthread_ahead=1`` additionally selects rolling, target-specific private
+thread/worker creation. It defaults off and requires an admitted owner boot
+and a positive, validated numeric creator pool. The combined candidate uses
+``cpuhp.boot_creators=8`` and ``cpuhp.kthread_ahead=1``; its historical control
+uses ``cpuhp.boot_creators=0 cpuhp.kthread_ahead=0 cpuhp.owner_launch=0``.
+Numeric creator users without ahead retain their existing policy. A emits
+neither ahead events nor ahead/handoff receipts.
+
 Admission requires the reviewed CPUHP callback tables, fresh boot targets,
 unambiguous own-primary SMT dependencies, one online boot CPU, native parallel
 transport, and successful architecture and optional creator episode setup.
@@ -158,3 +166,141 @@ inspection/rollback summary must also complete; an owner receipt emitted before
 that summary is not proof of completed post-kick failure rollback.
 Receipts alone are not a substitute for complete native, callback, FULL,
 resource, scheduler and fork evidence or for boot/runtime qualification.
+
+Rolling private role inventory
+------------------------------
+
+Ahead does not run PREPARE callbacks early. Real, validated boot creator tasks
+build at most one target bundle per supplier callback, using the existing
+typed ``smpboot_prefetch_cpu()`` and ``wq_prefetch_cpu()`` lists with tagged
+creation. Registrations, target masks, existing stores and real pool need
+determine the required roles; the kernel contains no fixed role-count template.
+Only speculative scratch sets ``writer_pinned_roles``: the ordered registration
+catalogue is immutable under the BP's real writer for this epoch, with one
+producer per target. The original seed/demand registration-lock path remains.
+
+The first-SMT exception uses ordinary on-demand role preparation. No private
+registration pointer or supplier callback spans its writer drop. In the main
+epoch, initial eligibility is published before ``boot_kthread_supply_start()``;
+owners may launch immediately, without a materialize-all barrier. Successful
+supplier activation prints::
+
+    CPUHP kthread ahead admitted: version=1 unadopted_limit=8
+
+An unexpected supplier-admission failure after the seed is fatal rather than
+silently switching a partially started treatment to another policy.
+
+This revision eagerly seeds and validates the whole configured creator pool,
+including its real clone-context probes, before the first exception. Dynamic
+creator growth is not claimed. Eight is an experimental upper bound, not an
+optimal-width result. Independently, at most eight supplier-owned unadopted
+bundles may be BUILDING/READY or retained after a failed partial build,
+including a claimed bundle still awaited by an owner. This bounds speculative
+resources, not the number of FULL owners,
+ordinary demand requests, helper workers or native startups. Durable per-target
+metadata is allocated once; there is no new thread per AP.
+
+READY-first claims search own core, local node and then other shards before
+considering EMPTY demand and finally any remaining eligible target. The final
+unfiltered pass is essential: a BUILDING-to-READY transition between filtered
+scans must not cause an owner to exit with eligible work stranded. Publication,
+one-time claims and the before-claim witness use the same target-shard lock.
+
+A separate atomic count tracks eligible, unclaimed EMPTY slots. Publishing
+eligibility increments it; a supplier reservation or owner demand claim
+decrements it under that shard lock. Supplier wakes require both an EMPTY
+budget and a free inventory credit, and a real producer reservation immediately
+notifies one useful peer before construction. Empty callbacks check the budget
+in O(1), without scanning shards or propagating wakes. This pairs with the
+creator engine's coalesced wake hint; it is not a permanent global-empty latch,
+a per-target BP check, or a claim that every configured task executes on a
+different CPU. Races may still cause a bounded no-progress recheck.
+
+An owner winning on EMPTY retains immediate, tagged demand creation. A
+BUILDING target waits only for its own completion, outside all shard locks.
+Creators fork their own speculative roles inline instead of self-queueing or
+joining themselves; regular owner demand has priority in the creator engine.
+READY lists transfer once into the already-initialized owner stage, before
+``st->boot_assets`` is published for normal PREPARE. They are never erased by
+another stage initialization or prefetched a second time. CSD, Hyper-V and
+ring-buffer assets remain owner-staged, and all standard callbacks, bindings,
+publication and the single native request retain their original ordering.
+
+The owner ``cpuhp_ready_stage`` and six stage-part markers remain. Adoption or
+target-specific NEED happens in part 0; a demand miss retains smpboot creation
+in parts 0--1 and workqueue creation in parts 1--2. An adopter skips those two
+prefetch calls, not the normal PREPARE callbacks. A negative prefetch status
+never becomes READY or falls back to another producer: it wakes the target's
+owner for pre-kick failure, and partial lists remain owned until disposal.
+
+At owner/AP/sender quiescence, ``boot_kthread_supply_stop()`` separately seals
+and joins all supplier callbacks and their child handoffs. Only then may the
+sink stop/free unpublished roles, clear their catalogue authority, roll back
+PREPARE, end architecture resources or release the writer. Thus an owner
+failing before adoption cannot retire the lifetime of a still-building bundle.
+
+Ahead trace and clean receipts
+------------------------------
+
+The additional event is ``cpuhp_owner:cpuhp_kthread_ahead``::
+
+    version=1 epoch=%u target=%u edge=%u producer_cpu=%u producer_pid=%d threads=%u workers=%u before_claim=%u
+
+The producer fields identify the original BUILD context, or the owner for
+DEMAND. The actual event actor/consumer is the ordinary ftrace CPU/PID. This
+revision keeps a creator bound throughout a callback, so BUILD and READY
+also have the same actual producer CPU/PID; relocation occurs between callbacks.
+Queue issuer for a speculative role is its producer, not its later launch
+owner. Join typed target/kind/slot and child identity, including any explicit
+creator-executor reassignment, rather than attributing every fork on that task
+during its BUILD interval to this bundle.
+
+Edges and field semantics are:
+
+* BUILD=1: durable unique producer reservation; counts and before_claim are zero.
+* READY=2: both prefetch APIs returned complete success; counts are actual typed
+  list nodes. While holding the shard lock, before_claim latches ``!claimed``.
+* NEED=3: that owner still observes BUILDING under the lock; counts and flag
+  are zero. Only this edge contributes to waited, not every adoption.
+* ADOPT=4: the whole lists have transferred to the same owner's stage; counts
+  and the lock-protected flag follow READY. A READY-before-CLAIM hit needs no
+  NEED event. NEED-to-ADOPT brackets the actual target role-availability wait,
+  including wake/scheduling overhead, not invented off-CPU or elapsed time.
+* DEMAND=5: the owner has created its own target's roles in the normal staging
+  order; counts are actual lists and before_claim is zero. This includes seed.
+* DROP=6: unpublished supplier lists were synchronously disposed after stop;
+  counts describe the disposed lists and retain any READY flag. A dropped
+  READY-before-claim bundle is not counted as an adopted before_claim hit.
+
+The final receipt is exactly::
+
+    CPUHP kthread ahead: version=1 intended=N built=N adopted=N before_claim=N waited=N demand=N discarded=N threads=N workers=N
+
+Built counts complete supplier bundles, adopted/discarded their one-time
+disposition, and demand counts targets whose owner created its own roles.
+Thus built equals adopted plus discarded, and a successful full boot has
+adopted plus demand equal intended. Before_claim counts only adopted complete
+bundles whose READY publication preceded CLAIM under the shard lock. Threads
+and workers sum actual created supplier and demand list nodes once, including
+discarded bundles; adoption does not add them again. An incomplete role build
+omits this success-format receipt and explicitly reports incomplete. No genuine
+before_claim hit is an explicit hold, not a performance/supply success.
+
+All ahead target stages, including seed and demand, set
+``audit_kthread_handoff`` before formal PREPARE. Actual successful typed takes
+emit the parent's raw ``cpuhp:cpuhp_kthread_take`` event with
+``target kind slot child``. A take precedes an optional smpboot create hook,
+or workqueue binding/start: require the actual callback to complete as well.
+The stage's take/miss counters survive consumption and discard and are reduced
+over all intended targets in a separate line::
+
+    CPUHP kthread handoffs: threads=N workers=N slow_threads=N slow_workers=N
+
+Both slow counts must be zero, and actual committed typed tasks must agree
+with the required role profile in clean as well as traced B. Functional slow
+fallback or an unaccounted prefetched role never quietly qualifies as a supply
+hit. The fixed operator profile additionally requires its actual three smpboot
+and two pool-worker takes per target, joined to tagged child creation and real
+callback actors; these numbers are reader/profile constraints, not kernel role
+constants. Scheduler/fork evidence remains necessary. Neither inventory counts
+nor helper occupancy establishes a reduction in clean whole ``smp_init`` time.
