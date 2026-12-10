@@ -119,6 +119,11 @@ void kthread_unpark(struct task_struct *k);
 bool kthread_boot_bind_parked(struct task_struct *k, unsigned int cpu);
 void kthread_boot_unpark_bound(struct task_struct *k);
 #endif
+/* Boot owner epoch only; a negative begin result must decline the treatment. */
+bool boot_kthread_creators_requested(void);
+int boot_kthread_creators_begin(void);
+void boot_kthread_creators_end(void);
+void boot_kthread_creator_online(unsigned int cpu);
 void kthread_parkme(void);
 #define kthread_exit(result) do_exit(result)
 void kthread_complete_and_exit(struct completion *, long) __noreturn;
