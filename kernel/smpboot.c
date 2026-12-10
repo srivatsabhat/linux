@@ -80,6 +80,13 @@ void __init idle_threads_init(void)
 static LIST_HEAD(hotplug_threads);
 static DEFINE_MUTEX(smpboot_threads_lock);
 
+int __init boot_owner_idle_prepare(unsigned int cpu)
+{
+	struct task_struct *idle = idle_thread_get(cpu);
+
+	return IS_ERR(idle) ? PTR_ERR(idle) : 0;
+}
+
 #ifdef HAVE_CPUHP_BOOT_PREFETCH
 bool __init smpboot_ctrlprep_supported(void)
 {

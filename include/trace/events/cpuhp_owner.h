@@ -1,0 +1,104 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#undef TRACE_SYSTEM
+#define TRACE_SYSTEM cpuhp_owner
+
+#ifndef _TRACE_CPUHP_OWNER_H
+enum cpuhp_owner_role {
+	CPUHP_OWNER_COORDINATOR = 1,
+	CPUHP_OWNER_WORKER,
+	CPUHP_OWNER_AP,
+	CPUHP_OWNER_SINK,
+};
+
+enum cpuhp_owner_edge {
+	CPUHP_OWNER_EPOCH = 1,
+	CPUHP_OWNER_ELIGIBLE,
+	CPUHP_OWNER_QUEUE,
+	CPUHP_OWNER_ENTER,
+	CPUHP_OWNER_CLAIM,
+	CPUHP_OWNER_STAGE,
+	CPUHP_OWNER_STAGED,
+	CPUHP_OWNER_PREPARE,
+	CPUHP_OWNER_PREPARED,
+	CPUHP_OWNER_BIND,
+	CPUHP_OWNER_ARM,
+	CPUHP_OWNER_KICK,
+	CPUHP_OWNER_RETURN,
+	CPUHP_OWNER_FULL,
+	CPUHP_OWNER_FAILURE,
+	CPUHP_OWNER_EMPTY,
+	CPUHP_OWNER_EXIT,
+	CPUHP_OWNER_UNDO,
+	CPUHP_OWNER_DRAIN,
+};
+
+enum cpuhp_owner_reason {
+	CPUHP_OWNER_NONE,
+	CPUHP_OWNER_FIRST_SMT,
+	CPUHP_OWNER_PRIMARY,
+	CPUHP_OWNER_PRIMARY_FULL,
+	CPUHP_OWNER_OWN_CORE,
+	CPUHP_OWNER_LOCAL_NODE,
+	CPUHP_OWNER_STEAL,
+	CPUHP_OWNER_NO_READY,
+	CPUHP_OWNER_IDLE_FAILED,
+	CPUHP_OWNER_PREPARE_FAILED,
+	CPUHP_OWNER_RESOURCE_FAILED,
+	CPUHP_OWNER_BIND_FAILED,
+	CPUHP_OWNER_ARCH_FAILED,
+	CPUHP_OWNER_AP_FAILED,
+};
+#endif
+
+#if !defined(_TRACE_CPUHP_OWNER_H) || defined(TRACE_HEADER_MULTI_READ)
+#define _TRACE_CPUHP_OWNER_H
+
+#include <linux/tracepoint.h>
+
+/*
+ * Version 1: seq is actor-local; depth and ready are exact at ELIGIBLE/CLAIM.
+ * ready is sampled elsewhere, or UINT_MAX if tracing was off at admission.
+ */
+TRACE_EVENT(cpuhp_owner,
+	TP_PROTO(unsigned int epoch, unsigned int actor, unsigned int owner,
+		 unsigned int target, unsigned int role, unsigned int edge,
+		 unsigned int reason, unsigned int shard, unsigned int depth,
+		 unsigned int ready, unsigned int seq, int result),
+	TP_ARGS(epoch, actor, owner, target, role, edge, reason, shard, depth, ready, seq, result),
+	TP_STRUCT__entry(
+		__field(unsigned int, epoch)
+		__field(unsigned int, actor)
+		__field(unsigned int, owner)
+		__field(unsigned int, target)
+		__field(unsigned int, role)
+		__field(unsigned int, edge)
+		__field(unsigned int, reason)
+		__field(unsigned int, shard)
+		__field(unsigned int, depth)
+		__field(unsigned int, ready)
+		__field(unsigned int, seq)
+		__field(int, result)
+	),
+	TP_fast_assign(
+		__entry->epoch = epoch;
+		__entry->actor = actor;
+		__entry->owner = owner;
+		__entry->target = target;
+		__entry->role = role;
+		__entry->edge = edge;
+		__entry->reason = reason;
+		__entry->shard = shard;
+		__entry->depth = depth;
+		__entry->ready = ready;
+		__entry->seq = seq;
+		__entry->result = result;
+	),
+	TP_printk("version=1 epoch=%u actor=%u owner=%u target=%u role=%u edge=%u reason=%u shard=%u depth=%u ready=%u seq=%u result=%d",
+		  __entry->epoch, __entry->actor, __entry->owner, __entry->target,
+		  __entry->role, __entry->edge, __entry->reason, __entry->shard,
+		  __entry->depth, __entry->ready, __entry->seq, __entry->result)
+);
+
+#endif /* _TRACE_CPUHP_OWNER_H */
+
+#include <trace/define_trace.h>

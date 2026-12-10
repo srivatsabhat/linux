@@ -140,6 +140,16 @@ static inline int add_cpu(unsigned int cpu) { return 0;}
 static inline int arch_cpu_rescan_dead_smt_siblings(void) { return 0; }
 
 #endif /* CONFIG_SMP */
+
+#if defined(CONFIG_HOTPLUG_PARALLEL) && defined(CONFIG_X86_64) && \
+	defined(CONFIG_HOTPLUG_CPU) && defined(CONFIG_HOTPLUG_CORE_SYNC_FULL)
+bool cpuhp_owner_active(void);
+bool cpuhp_owner_shared(void);
+#else
+static inline bool cpuhp_owner_active(void) { return false; }
+static inline bool cpuhp_owner_shared(void) { return false; }
+#endif
+
 extern const struct bus_type cpu_subsys;
 
 #ifdef CONFIG_PM_SLEEP_SMP
