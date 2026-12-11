@@ -21,6 +21,9 @@ struct boot_prep_assets {
 #if defined(CONFIG_HOTPLUG_PARALLEL) && defined(CONFIG_X86_64) && \
 	defined(CONFIG_HOTPLUG_CPU) && defined(CONFIG_HOTPLUG_CORE_SYNC_FULL)
 #define HAVE_CPUHP_BOOT_PREFETCH
+bool __init boot_elastic_fork_enter(unsigned int cpu);
+void __init boot_elastic_fork_leave(unsigned int cpu);
+bool boot_kthread_elastic_mode(void);
 bool __init boot_kthprio_start(void);
 void __init boot_kthprio_focus(unsigned int cpu);
 void __init boot_kthprio_stop(void);

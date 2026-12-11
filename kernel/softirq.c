@@ -1141,6 +1141,7 @@ static struct smp_hotplug_thread softirq_threads = {
 	.thread_should_run	= ksoftirqd_should_run,
 	.thread_fn		= run_ksoftirqd,
 	.thread_comm		= "ksoftirqd/%u",
+	.boot_static		= true,
 };
 
 #ifdef CONFIG_IRQ_FORCED_THREADING

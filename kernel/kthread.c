@@ -199,6 +199,7 @@ enum KTHREAD_BITS {
 	KTHREAD_SHOULD_STOP,
 	KTHREAD_SHOULD_PARK,
 	KTHREAD_BOOT_CREATOR,
+	KTHREAD_BOOT_ELASTIC,
 };
 
 static inline struct kthread *to_kthread(struct task_struct *k)
@@ -215,12 +216,15 @@ static void kthread_create_failed(struct kthread_create_info *create, int error)
 
 static unsigned int boot_creators_nr __ro_after_init;
 static bool boot_creators_invalid __ro_after_init;
+static bool boot_creators_auto __ro_after_init;
 
 static int __init boot_creators_setup(char *arg)
 {
 	unsigned int nr = 0;
-	int ret = arg ? kstrtouint(arg, 0, &nr) : -EINVAL;
+	int ret;
 
+	boot_creators_auto = arg && !strcmp(arg, "auto");
+	ret = boot_creators_auto ? 0 : (arg ? kstrtouint(arg, 0, &nr) : -EINVAL);
 	boot_creators_invalid = ret || nr > BOOT_KTHREAD_CREATORS_MAX;
 	boot_creators_nr = boot_creators_invalid ? 0 : nr;
 	return boot_creators_invalid ? -EINVAL : 0;
@@ -229,10 +233,20 @@ early_param("cpuhp.boot_creators", boot_creators_setup);
 
 bool boot_kthread_creators_requested(void)
 {
-	return boot_creators_nr || boot_creators_invalid;
+	return boot_creators_nr || boot_creators_auto || boot_creators_invalid;
 }
 
 #ifdef HAVE_CPUHP_BOOT_PREFETCH
+bool __init cpuhp_elastic_requested(void)
+{
+	return boot_creators_auto && !boot_creators_invalid;
+}
+
+bool boot_kthread_elastic_mode(void)
+{
+	return boot_creators_auto;
+}
+
 struct boot_kthread_pool {
 	struct boot_creator_pool_trace stats;
 	struct boot_creator_supply_trace supply;
@@ -256,6 +270,7 @@ struct boot_kthread_creator {
 	unsigned long supply_seen;
 	bool supplying, supply_again;
 	int error;
+	int saved_fork_node;
 };
 
 /* Publication, queues and counters are protected by kthread_create_lock. */
@@ -334,7 +349,7 @@ static bool boot_creator_creds_ok(void)
 	return same;
 }
 
-static bool boot_creator_context_ok(void)
+static bool boot_creator_context_ok(bool bound_parent)
 {
 	struct sighand_struct *sighand;
 	bool same;
@@ -361,7 +376,8 @@ static bool boot_creator_context_ok(void)
 		same = sighand->action[SIGCHLD - 1].sa.sa_handler == SIG_IGN;
 #ifdef CONFIG_CGROUPS
 	scoped_guard(rcu)
-		same = same && current->no_cgroup_migration &&
+		same = same && (current->no_cgroup_migration ||
+				(bound_parent && (current->flags & PF_NO_SETAFFINITY))) &&
 			task_css_set(current) == task_css_set(kthreadd_task);
 #endif
 #ifdef CONFIG_CPUSETS
@@ -380,7 +396,7 @@ static int boot_creator_child_context(struct boot_kthread_creator *creator, int 
 	int hint = IS_ENABLED(CONFIG_NUMA) ? node : NUMA_NO_NODE;
 	int ret;
 
-	if (!boot_creator_context_ok() || to_kthread(current)->node != hint ||
+	if (!boot_creator_context_ok(false) || to_kthread(current)->node != hint ||
 	    (current->flags & PF_NO_SETAFFINITY))
 		return -EPERM;
 	/* Do not publish a child with its private creator's singleton affinity. */
@@ -388,6 +404,49 @@ static int boot_creator_child_context(struct boot_kthread_creator *creator, int 
 	if (!ret && !cpumask_equal(current->cpus_ptr, pool->child_affinity))
 		ret = -EXDEV;
 	return ret;
+}
+
+/* Only an enlisted, bound cpuhp/N thread may fork its own target's roles. */
+bool __init boot_elastic_fork_enter(unsigned int cpu)
+{
+	struct boot_kthread_pool *pool = READ_ONCE(boot_creators);
+	struct boot_kthread_creator *c;
+
+	if (WARN_ON_ONCE(!pool || !boot_creators_auto || cpu != raw_smp_processor_id() ||
+			 cpu >= nr_cpu_ids || !cpu_active(cpu) ||
+			 !kthread_is_per_cpu(current) ||
+			 !cpumask_equal(current->cpus_ptr, cpumask_of(cpu)) ||
+			 !boot_creator_context_ok(true))) {
+		if (pool) {
+			scoped_guard(spinlock, &kthread_create_lock)
+				pool->supply.errors++;
+		}
+		return false;
+	}
+	c = &pool->creators[cpu];
+	c->pool = pool;
+	c->cpu = cpu;
+	c->id = cpu;
+	c->task = current;
+	/*
+	 * Per-CPU actors cannot migrate cgroups. Preserve the inherited fork
+	 * guard until their child has completed its own context checks.
+	 */
+	cgroup_init_kthreadd();
+#ifdef CONFIG_NUMA
+	c->saved_fork_node = current->pref_node_fork;
+#endif
+	set_bit(KTHREAD_BOOT_ELASTIC, &to_kthread(current)->flags);
+	return true;
+}
+
+void __init boot_elastic_fork_leave(unsigned int cpu)
+{
+	clear_bit(KTHREAD_BOOT_ELASTIC, &to_kthread(current)->flags);
+#ifdef CONFIG_NUMA
+	current->pref_node_fork = boot_creators->creators[cpu].saved_fork_node;
+#endif
+	cgroup_kthread_ready();
 }
 
 static void boot_creator_request_done(struct kthread_create_info *create,
@@ -447,6 +506,14 @@ static struct task_struct *boot_creator_enqueue(struct kthread_create_info *crea
 	    cpu_online(key->target))
 		return NULL;
 	kt = tsk_is_kthread(current);
+	if (boot_creators_auto) {
+		if (!kt || !test_bit(KTHREAD_BOOT_ELASTIC, &kt->flags))
+			return ERR_PTR(-EPERM);
+		creator = &pool->creators[raw_smp_processor_id()];
+		if (WARN_ON_ONCE(creator->task != current))
+			return ERR_PTR(-EPERM);
+		*inline_create = true;
+	}
 	if (kt && test_bit(KTHREAD_BOOT_CREATOR, &kt->flags)) {
 		struct boot_kthread_creator *self = kt->data;
 
@@ -561,7 +628,7 @@ static void boot_creator_execute(struct boot_kthread_creator *creator,
 		creator->active = 0;
 		pool->stats.active--;
 		boot_creator_drained(pool);
-		wake = boot_supply_next(pool);
+		wake = boot_creators_auto ? NULL : boot_supply_next(pool);
 	}
 	boot_creator_wake(wake);
 }
@@ -571,6 +638,12 @@ static void boot_creator_inline(struct kthread_create_info *create)
 	struct boot_kthread_creator *creator = create->creator;
 	struct boot_kthread_pool *pool = creator->pool;
 
+	if (boot_creators_auto) {
+		scoped_guard(spinlock, &kthread_create_lock)
+			boot_creator_pick(creator, create);
+		boot_creator_execute(creator, create);
+		return;
+	}
 	for (;;) {
 		struct kthread_create_info *urgent;
 
@@ -651,7 +724,7 @@ static int boot_creator_check(struct boot_kthread_creator *creator)
 	};
 	int pid;
 
-	if (!boot_creator_context_ok())
+	if (!boot_creator_context_ok(false))
 		return -EPERM;
 	init_completion(&probe.done);
 #ifdef CONFIG_NUMA
@@ -855,6 +928,8 @@ void boot_kthread_creator_online(unsigned int cpu)
 	struct task_struct *task = NULL;
 	unsigned int id;
 
+	if (boot_creators_auto)
+		return;
 	/* This is a notification at real FULL, never a migration or a join on the AP. */
 	scoped_guard(spinlock, &kthread_create_lock) {
 		pool = boot_creators;
@@ -889,7 +964,7 @@ static void __init boot_creators_dispose(struct boot_kthread_pool *pool)
 {
 	free_cpumask_var(pool->child_affinity);
 	free_cpumask_var(pool->placed);
-	kfree(pool->creators);
+	kvfree(pool->creators);
 	kfree(pool);
 }
 
@@ -925,7 +1000,8 @@ int __init boot_kthread_creators_begin(void)
 	pool->stats.nr = boot_creators_nr;
 	pool->boot_cpu = raw_smp_processor_id();
 	init_waitqueue_head(&pool->drained);
-	pool->creators = kcalloc(pool->stats.nr, sizeof(*pool->creators), GFP_KERNEL);
+	pool->creators = kvcalloc(boot_creators_auto ? nr_cpu_ids : pool->stats.nr,
+				  sizeof(*pool->creators), GFP_KERNEL);
 	if (!pool->creators)
 		goto free_pool;
 	if (!zalloc_cpumask_var(&pool->child_affinity, GFP_KERNEL) ||
@@ -968,6 +1044,8 @@ int __init boot_kthread_creators_begin(void)
 	}
 	for_each_online_cpu(cpu)
 		boot_kthread_creator_online(cpu);
+	if (boot_creators_auto)
+		return 0;
 	pr_info("CPUHP boot creators: requested=%u effective=%u parent=%d boot_cpu=%u probes=%u\n",
 		boot_creators_nr, pool->stats.nr, task_pid_nr(kthreadd_task),
 		pool->boot_cpu, pool->stats.nr);
@@ -1011,6 +1089,20 @@ void __init boot_kthread_creators_end(void)
 		pool->stats.cancelled, pool->stats.peak, pool->stats.remote,
 		pool->stats.placed, pool->stats.pending, pool->stats.inflight,
 		pool->stats.active);
+	if (boot_creators_auto) {
+		unsigned int actors = 0, remote = 0, cpu;
+
+		for_each_possible_cpu(cpu) {
+			if (pool->creators[cpu].requests) {
+				actors++;
+				remote += cpu != pool->boot_cpu;
+			}
+		}
+		pr_info("CPUHP elastic forks: actors=%u remote_actors=%u submitted=%u completed=%u failed=%u cancelled=%u peak=%u remote=%u rejected=%u\n",
+			actors, remote, pool->stats.submitted, pool->stats.completed,
+			pool->stats.failed, pool->stats.cancelled, pool->stats.peak,
+			pool->stats.remote, pool->supply.errors);
+	}
 	trace_boot_kthread_pool(BCP_END, &pool->stats, 0);
 	boot_creators_dispose(pool);
 }
@@ -1430,7 +1522,8 @@ int tsk_fork_get_node(struct task_struct *tsk)
 #ifdef CONFIG_NUMA
 	struct kthread *kt = tsk_is_kthread(tsk);
 
-	if (tsk == kthreadd_task || (kt && test_bit(KTHREAD_BOOT_CREATOR, &kt->flags)))
+	if (tsk == kthreadd_task || (kt && (test_bit(KTHREAD_BOOT_CREATOR, &kt->flags) ||
+					   test_bit(KTHREAD_BOOT_ELASTIC, &kt->flags))))
 		return tsk->pref_node_fork;
 #endif
 	return NUMA_NO_NODE;
@@ -1492,6 +1585,11 @@ struct task_struct *__kthread_create_on_node(int (*threadfn)(void *data),
 
 	spin_lock(&kthread_create_lock);
 	task = boot_creator_enqueue(create, &inline_create);
+	if (IS_ERR(task)) {
+		spin_unlock(&kthread_create_lock);
+		kfree(create->full_name);
+		goto free_create;
+	}
 	if (!task) {
 		list_add_tail(&create->list, &kthread_create_list);
 		kthprio_enqueue(create);

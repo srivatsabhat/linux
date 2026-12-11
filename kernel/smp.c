@@ -1145,6 +1145,7 @@ void __init setup_nr_cpu_ids(void)
 }
 
 static enum { BOOT_WALL_OFF, BOOT_WALL_HV, BOOT_WALL_TEST } boot_wall __initdata;
+static u64 boot_start_ns __initdata;
 
 static int __init parse_boot_wall(char *arg)
 {
@@ -1166,6 +1167,11 @@ u64 __init smp_boot_stamp(void)
 		return hv_read_reference_counter() * 100;
 #endif
 	return boot_wall == BOOT_WALL_TEST ? ktime_get_ns() : 0;
+}
+
+u64 __init smp_boot_start_stamp(void)
+{
+	return boot_start_ns;
 }
 
 static struct {
@@ -1226,8 +1232,11 @@ void __init smp_boot_group_stamps(u64 native, u64 publish, u64 rows, u64 end)
 void __init smp_init(void)
 {
 	u64 start = smp_boot_stamp(), idle, prepared, brought;
+	const char *clock = boot_wall == BOOT_WALL_HV ? "hv-ref" :
+		boot_wall == BOOT_WALL_TEST ? "test-mono" : "off";
 	int num_nodes, num_cpus;
 
+	boot_start_ns = start;
 	trace_cpuhp_smp_init(true);
 	idle_threads_init();
 	idle = smp_boot_stamp();
@@ -1237,6 +1246,7 @@ void __init smp_init(void)
 	pr_info("Bringing up secondary CPUs ...\n");
 
 	bringup_nonboot_cpus(setup_max_cpus);
+	boot_idle_finish();
 	brought = smp_boot_stamp();
 
 	num_nodes = num_online_nodes();
@@ -1254,8 +1264,7 @@ void __init smp_init(void)
 			pr_warn("CPUHP SMP wall: unresolved or unavailable clock\n");
 		else
 			pr_info("CPUHP SMP wall: clock=%s start_ns=%llu end_ns=%llu elapsed_ns=%llu\n",
-				boot_wall == BOOT_WALL_HV ? "hv-ref" : "test-mono",
-				start, end, end - start);
+				clock, start, end, end - start);
 		if (start && start <= idle && idle <= prepared && prepared <= brought &&
 		    brought <= end && row_pass.tail && !row_pass.bad)
 			pr_info("CPUHP SMP envelope: idle_ns=%llu threads_ns=%llu bringup_ns=%llu tail_ns=%llu cache_ns=%llu\n",
@@ -1272,6 +1281,7 @@ void __init smp_init(void)
 				row_pass.launch, row_pass.watchdog, row_pass.topology,
 				row_pass.nmi, row_pass.announce, row_pass.cache);
 	}
+	boot_idle_report(start ? clock : "off");
 }
 
 /**

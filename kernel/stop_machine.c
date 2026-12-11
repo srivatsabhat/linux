@@ -596,6 +596,7 @@ static struct smp_hotplug_thread cpu_stop_threads = {
 	.helper_create		= true,
 	.park			= cpu_stop_park,
 	.selfparking		= true,
+	.boot_static		= true,
 };
 
 static int __init cpu_stop_init(void)

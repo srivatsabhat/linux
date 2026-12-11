@@ -28,6 +28,11 @@ struct smpboot_thread_data;
  *			unparked (cpu online)
  * @selfparking:	Thread is not parked by the park function.
  * @helper_create:	The create hook may run on a boot preparation helper.
+ * @boot_static:	Unpublished boot threads may retain this descriptor across
+ *			the first SMT hotplug writer drop. The descriptor, mask,
+ *			per-CPU storage and callbacks have permanent built-in
+ *			lifetime. Mask contents and store and callback pointers
+ *			are immutable after registration; never unregister it.
  * @thread_comm:	The base name of the thread
  * @cpumask:		Optional CPU mask, valid and unchanged until unregister.
  *			Defaults to cpu_possible_mask. Descriptors sharing
@@ -45,6 +50,7 @@ struct smp_hotplug_thread {
 	void				(*unpark)(unsigned int cpu);
 	bool				selfparking;
 	bool				helper_create;
+	bool				boot_static;
 	const char			*thread_comm;
 	const struct cpumask		*cpumask;
 };
