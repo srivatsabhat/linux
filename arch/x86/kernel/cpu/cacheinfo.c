@@ -657,6 +657,11 @@ static DEFINE_PER_CPU(struct cpuhp_owner_cache_sample, cache_boot_sample);
 static DEFINE_MUTEX(cache_boot_trace_mutex);
 static unsigned int cache_boot_trace_epoch;
 
+static struct {
+	struct stop_machine_boot_result result;
+	int ret;
+} cache_boot_rendezvous __ro_after_init;
+
 static __always_inline void
 cache_boot_stamp(struct cpuhp_owner_cache_sample *sample,
 		 enum cpuhp_owner_cache_edge edge)
@@ -934,39 +939,76 @@ static void cache_boot_report(struct stop_machine_boot_trace *trace, int ret,
 	}
 }
 
-static bool cache_aps_init_traced(void)
+/* Emit the receipt after smp_init(), outside the measured cache tail. */
+static int __init cache_boot_rendezvous_report(void)
+{
+	const struct stop_machine_boot_result *result = &cache_boot_rendezvous.result;
+	const char *policy = "none", *status = "error";
+	int ret = cache_boot_rendezvous.ret;
+
+	if (!result->ran)
+		return 0;
+	if (result->participated)
+		policy = result->buckets ? "sharded" : "flat";
+	if (!ret && result->verified)
+		status = result->fallback ? "fallback" : "ok";
+
+	pr_info("CPUHP elastic cache rendezvous: policy=%s requested=%u participated=%u callbacks=%u closed=%u buckets=%u closed_buckets=%u ret=%d fallback=%d status=%s\n",
+		policy, result->requested, result->participated, result->callbacks,
+		result->closed, result->buckets, result->closed_buckets,
+		ret, result->fallback, status);
+	return 0;
+}
+core_initcall(cache_boot_rendezvous_report);
+
+static bool cache_aps_init_boot(bool elastic, bool traced)
 {
 	struct stop_machine_boot_trace trace = {
 		.cpu = &cache_boot_stop,
 	};
+	struct stop_machine_boot_trace *diag = traced ? &trace : NULL;
+	struct stop_machine_boot_result result = {};
 	unsigned int cpu;
 	int ret, gate_ret = 0;
 
-	if (!mutex_trylock(&cache_boot_trace_mutex)) {
-		pr_info_once("CPUHP owner cache diagnostics excluded: -EBUSY; using standard rendezvous\n");
-		return false;
+	if (diag && !mutex_trylock(&cache_boot_trace_mutex)) {
+		pr_info_once("CPUHP owner cache diagnostics excluded: -EBUSY%s\n",
+			     elastic ? "" : "; using standard rendezvous");
+		diag = NULL;
 	}
+	if (!elastic && !diag)
+		return false;
 
 	cpus_read_lock();
-	if (!++cache_boot_trace_epoch)
-		cache_boot_trace_epoch++;
-	trace.epoch = cache_boot_trace_epoch;
-	for_each_online_cpu(cpu) {
-		struct stop_machine_boot_cpu *stop = per_cpu_ptr(trace.cpu, cpu);
-		struct cpuhp_owner_cache_sample *cache = per_cpu_ptr(&cache_boot_sample, cpu);
+	if (diag) {
+		if (!++cache_boot_trace_epoch)
+			cache_boot_trace_epoch++;
+		trace.epoch = cache_boot_trace_epoch;
+		for_each_online_cpu(cpu) {
+			struct stop_machine_boot_cpu *stop = per_cpu_ptr(trace.cpu, cpu);
+			struct cpuhp_owner_cache_sample *cache;
 
-		memset(stop, 0, sizeof(*stop));
-		memset(cache, 0, sizeof(*cache));
-		stop->epoch = trace.epoch;
+			cache = per_cpu_ptr(&cache_boot_sample, cpu);
+			memset(stop, 0, sizeof(*stop));
+			memset(cache, 0, sizeof(*cache));
+			stop->epoch = trace.epoch;
+		}
 	}
-	ret = stop_machine_boot_cpuslocked(cache_rendezvous_handler, &trace, &trace);
-	if (!trace.ran) {
+	ret = stop_machine_boot_cpuslocked(cache_rendezvous_handler, diag, diag,
+					  elastic ? &result : NULL);
+	if (!trace.ran && !result.ran) {
 		gate_ret = ret;
 		ret = stop_machine_cpuslocked(cache_rendezvous_handler, NULL, cpu_online_mask);
 	}
-	cache_boot_report(&trace, ret, gate_ret);
+	if (diag)
+		cache_boot_report(&trace, ret, gate_ret);
+	if (result.ran) {
+		cache_boot_rendezvous.ret = ret;
+		cache_boot_rendezvous.result = result;
+	}
 	cpus_read_unlock();
-	mutex_unlock(&cache_boot_trace_mutex);
+	if (diag)
+		mutex_unlock(&cache_boot_trace_mutex);
 	return true;
 }
 
@@ -975,11 +1017,14 @@ static bool cache_aps_init_traced(void)
  */
 void cache_aps_init(void)
 {
+	bool elastic, traced;
+
 	if (!memory_caching_control || !get_cache_aps_delayed_init())
 		return;
 
-	if (!cpuhp_owner_active() || !trace_cpuhp_owner_cache_sample_enabled() ||
-	    !cache_aps_init_traced())
+	elastic = cpuhp_elastic_active();
+	traced = cpuhp_owner_active() && trace_cpuhp_owner_cache_sample_enabled();
+	if ((!elastic && !traced) || !cache_aps_init_boot(elastic, traced))
 		stop_machine(cache_rendezvous_handler, NULL, cpu_online_mask);
 	set_cache_aps_delayed_init(false);
 }

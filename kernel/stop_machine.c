@@ -8,6 +8,7 @@
  * Copyright (C) 2010		Tejun Heo <tj@kernel.org>
  */
 #include <linux/bug.h>
+#include <linux/cache.h>
 #include <linux/compiler.h>
 #include <linux/completion.h>
 #include <linux/cpu.h>
@@ -17,6 +18,7 @@
 #include <linux/export.h>
 #include <linux/percpu.h>
 #include <linux/sched.h>
+#include <linux/slab.h>
 #include <linux/stop_machine.h>
 #include <linux/stop_machine_boot.h>
 #include <linux/interrupt.h>
@@ -25,6 +27,7 @@
 #include <linux/atomic.h>
 #include <linux/nmi.h>
 #include <linux/sched/wake_q.h>
+#include <linux/topology.h>
 
 /*
  * Structure to determine completion condition and record errors.  May
@@ -166,7 +169,27 @@ enum multi_stop_state {
 	MULTI_STOP_RUN,
 	/* Exit */
 	MULTI_STOP_EXIT,
+	/* All stoppers acknowledged exit. */
+	MULTI_STOP_DONE,
 };
+
+#define MULTI_STOP_BOOT_PHASES		(MULTI_STOP_DONE - MULTI_STOP_PREPARE)
+#define MULTI_STOP_BOOT_BUCKET_SIZE	8
+
+struct multi_stop_boot_bucket {
+	atomic_t pending[MULTI_STOP_BOOT_PHASES];
+	unsigned int members;
+} ____cacheline_aligned;
+
+struct multi_stop_boot_cpu {
+	struct multi_stop_boot_bucket *bucket;
+	bool participated;
+	bool called;
+	bool closed;
+};
+
+/* Accessed only by the dispatcher and its stoppers under stop_cpus_mutex. */
+static DEFINE_PER_CPU(struct multi_stop_boot_cpu, multi_stop_boot_cpu);
 
 struct multi_stop_data {
 	cpu_stop_fn_t		fn;
@@ -175,6 +198,8 @@ struct multi_stop_data {
 	unsigned int		num_threads;
 	const struct cpumask	*active_cpus;
 	struct stop_machine_boot_trace *boot_trace;
+	struct stop_machine_boot_result *boot_result;
+	struct multi_stop_boot_bucket *boot_buckets;
 
 	enum multi_stop_state	state;
 	atomic_t		thread_ack;
@@ -196,6 +221,24 @@ static void ack_state(struct multi_stop_data *msdata)
 		set_state(msdata, msdata->state + 1);
 }
 
+static void ack_state_sharded(struct multi_stop_data *msdata,
+			      struct multi_stop_boot_bucket *bucket,
+			      enum multi_stop_state state)
+{
+	unsigned int phase = state - MULTI_STOP_PREPARE;
+
+	/*
+	 * The fully ordered decrements collect each CPU's work into the last
+	 * CPU in its bucket, then into the last bucket. Publish that work
+	 * before any stopper can act on the next phase.
+	 */
+	if (atomic_dec_and_test(&bucket->pending[phase]) &&
+	    atomic_dec_and_test(&msdata->boot_buckets->pending[phase])) {
+		/* Paired with the changed-state acquire in multi_cpu_stop(). */
+		smp_store_release(&msdata->state, state + 1);
+	}
+}
+
 notrace void __weak stop_machine_yield(const struct cpumask *cpumask)
 {
 	cpu_relax();
@@ -206,10 +249,18 @@ static int multi_cpu_stop(void *data)
 {
 	struct multi_stop_data *msdata = data;
 	enum multi_stop_state newstate, curstate = MULTI_STOP_NONE;
+	struct multi_stop_boot_bucket *bucket = NULL;
+	struct multi_stop_boot_cpu *boot_cpu = NULL;
 	int cpu = smp_processor_id(), err = 0;
 	const struct cpumask *cpumask;
 	unsigned long flags;
 	bool is_active;
+
+	if (unlikely(msdata->boot_result)) {
+		boot_cpu = this_cpu_ptr(&multi_stop_boot_cpu);
+		boot_cpu->participated = true;
+		bucket = boot_cpu->bucket;
+	}
 
 	stop_machine_boot_cpu_stamp(msdata->boot_trace, cpu, SM_BOOT_ARRIVE);
 
@@ -233,6 +284,8 @@ static int multi_cpu_stop(void *data)
 		stop_machine_yield(cpumask);
 		newstate = READ_ONCE(msdata->state);
 		if (newstate != curstate) {
+			if (bucket)
+				smp_acquire__after_ctrl_dep();
 			curstate = newstate;
 			switch (curstate) {
 			case MULTI_STOP_PREPARE:
@@ -248,15 +301,21 @@ static int multi_cpu_stop(void *data)
 			case MULTI_STOP_RUN:
 				stop_machine_boot_cpu_stamp(msdata->boot_trace, cpu,
 							    SM_BOOT_FN_BEGIN);
-				if (is_active)
+				if (is_active) {
 					err = msdata->fn(msdata->data);
+					if (boot_cpu)
+						boot_cpu->called = true;
+				}
 				stop_machine_boot_cpu_stamp(msdata->boot_trace, cpu,
 							    SM_BOOT_FN_END);
 				break;
 			default:
 				break;
 			}
-			ack_state(msdata);
+			if (bucket)
+				ack_state_sharded(msdata, bucket, curstate);
+			else
+				ack_state(msdata);
 		} else if (curstate > MULTI_STOP_PREPARE) {
 			/*
 			 * At this stage all other CPUs we depend on must spin
@@ -271,6 +330,8 @@ static int multi_cpu_stop(void *data)
 
 	local_irq_restore(flags);
 	stop_machine_boot_cpu_stamp(msdata->boot_trace, cpu, SM_BOOT_EXIT);
+	if (boot_cpu)
+		boot_cpu->closed = true;
 	return err;
 }
 
@@ -443,16 +504,16 @@ static bool queue_stop_cpus_work(const struct cpumask *cpumask,
 	return queued;
 }
 
-static int __stop_cpus(const struct cpumask *cpumask,
-		       cpu_stop_fn_t fn, void *arg,
-		       struct stop_machine_boot_trace *boot_trace)
+static int __stop_cpus(const struct cpumask *cpumask, struct multi_stop_data *msdata)
 {
+	struct stop_machine_boot_trace *boot_trace = msdata->boot_trace;
 	struct cpu_stop_done done;
 	bool queued;
 
-	cpu_stop_init_done(&done, cpumask_weight(cpumask));
+	cpu_stop_init_done(&done, msdata->boot_result ? msdata->num_threads :
+			  cpumask_weight(cpumask));
 	stop_machine_boot_call_stamp(boot_trace, SM_BOOT_DISPATCH_BEGIN);
-	queued = queue_stop_cpus_work(cpumask, fn, arg, &done, boot_trace);
+	queued = queue_stop_cpus_work(cpumask, multi_cpu_stop, msdata, &done, boot_trace);
 	if (!queued)
 		return -ENOENT;
 	wait_for_completion(&done.completion);
@@ -460,45 +521,148 @@ static int __stop_cpus(const struct cpumask *cpumask,
 	return done.ret;
 }
 
+static void multi_stop_boot_prepare(const struct cpumask *cpumask,
+				    struct multi_stop_data *msdata)
+{
+	struct stop_machine_boot_result *result = msdata->boot_result;
+	struct multi_stop_boot_bucket *buckets = NULL, **last = NULL;
+	unsigned int max_node = nr_node_ids, nr_buckets = 0;
+	unsigned int nr_cpus = msdata->num_threads;
+	unsigned int max_buckets, cpu, i, phase;
+
+	result->requested = nr_cpus;
+
+	/* A single online CPU cannot benefit from sharding. */
+	if (nr_cpus < 2)
+		goto flat;
+
+	/* At most one partially filled bucket per node, including unknown. */
+	max_buckets = min(nr_cpus, max_node +
+			  DIV_ROUND_UP(nr_cpus, MULTI_STOP_BOOT_BUCKET_SIZE));
+	max_buckets = max(max_buckets, 2U);
+	/* kmalloc preserves the cacheline alignment of the bucket array. */
+	buckets = kcalloc(max_buckets + 1, sizeof(*buckets), GFP_NOWAIT);
+	if (buckets)
+		last = kcalloc(max_node + 1, sizeof(*last), GFP_NOWAIT);
+	if (!last)
+		goto flat;
+
+	for_each_cpu(cpu, cpumask) {
+		struct multi_stop_boot_cpu *slot = &per_cpu(multi_stop_boot_cpu, cpu);
+		struct multi_stop_boot_bucket *bucket;
+		unsigned int node = cpu_to_node(cpu);
+
+		/* Keep unknown nodes in CPU-order chunks, too. */
+		node = min(node, max_node);
+		bucket = last[node];
+		if (!bucket || bucket->members == MULTI_STOP_BOOT_BUCKET_SIZE) {
+			bucket = &buckets[++nr_buckets];
+			last[node] = bucket;
+		}
+		bucket->members++;
+		*slot = (struct multi_stop_boot_cpu){ .bucket = bucket };
+	}
+	kfree(last);
+
+	/* Split a single short bucket without changing the participant mask. */
+	if (nr_buckets == 1) {
+		buckets[1].members--;
+		buckets[2].members = 1;
+		per_cpu(multi_stop_boot_cpu, cpumask_first(cpumask)).bucket = &buckets[2];
+		nr_buckets++;
+	}
+
+	/* The root counts buckets; each bucket counts its CPUs, once per phase. */
+	buckets[0].members = nr_buckets;
+	for (i = 0; i <= nr_buckets; i++)
+		for (phase = 0; phase < MULTI_STOP_BOOT_PHASES; phase++)
+			atomic_set(&buckets[i].pending[phase], buckets[i].members);
+	msdata->boot_buckets = buckets;
+	return;
+
+flat:
+	result->fallback = nr_cpus < 2 ? -EOPNOTSUPP : -ENOMEM;
+	kfree(buckets);
+	for_each_cpu(cpu, cpumask)
+		per_cpu(multi_stop_boot_cpu, cpu) = (struct multi_stop_boot_cpu){};
+}
+
+static void multi_stop_boot_finish(const struct cpumask *cpumask,
+				   struct multi_stop_data *msdata)
+{
+	struct stop_machine_boot_result *result = msdata->boot_result;
+	struct multi_stop_boot_bucket *buckets = msdata->boot_buckets;
+	const unsigned int exit_phase = MULTI_STOP_EXIT - MULTI_STOP_PREPARE;
+	unsigned int cpu, i, phase;
+	bool acked = msdata->state == MULTI_STOP_DONE;
+
+	/* Completion guarantees that no stopper still uses this storage. */
+	for_each_cpu(cpu, cpumask) {
+		struct multi_stop_boot_cpu *slot = &per_cpu(multi_stop_boot_cpu, cpu);
+
+		result->participated += slot->participated;
+		result->callbacks += slot->called;
+		result->closed += slot->closed;
+		slot->bucket = NULL;
+	}
+
+	if (buckets) {
+		if (result->participated)
+			result->buckets = buckets[0].members;
+		for (i = 0; i <= result->buckets; i++) {
+			for (phase = 0; phase < exit_phase; phase++)
+				acked &= !atomic_read(&buckets[i].pending[phase]);
+			if (atomic_read(&buckets[i].pending[exit_phase]))
+				acked = false;
+			else if (i)
+				result->closed_buckets++;
+		}
+		kfree(buckets);
+	}
+
+	result->verified = acked && result->participated == result->requested &&
+			   result->callbacks == result->requested &&
+			   result->closed == result->requested;
+}
+
 /**
  * stop_cpus - stop multiple cpus
  * @cpumask: cpus to stop
- * @fn: function to execute
- * @arg: argument to @fn
- * @boot_trace: optional admitted owner-boot diagnostic storage
+ * @msdata: rendezvous state and function to execute
  *
- * Execute @fn(@arg) on online cpus in @cpumask.  On each target cpu,
- * @fn is run in a process context with the highest priority
- * preempting any task on the cpu and monopolizing it.  This function
- * returns after all executions are complete.
+ * Run the stopper state machine on online cpus in @cpumask. Each stopper
+ * runs in process context at the highest priority, monopolizing its CPU.
+ * The caller must keep these CPUs online through completion.
  *
- * This function doesn't guarantee the cpus in @cpumask stay online
- * till @fn completes.  If some cpus go down in the middle, execution
- * on the cpu may happen partially or fully on different cpus.  @fn
- * should either be ready for that or the caller should ensure that
- * the cpus stay online until this function completes.
- *
- * All stop_cpus() calls are serialized making it safe for @fn to wait
- * for all cpus to start executing it.
+ * All stop_cpus() calls are serialized.
  *
  * CONTEXT:
  * Might sleep.
  *
  * RETURNS:
- * -ENOENT if @fn(@arg) was not executed at all because all cpus in
- * @cpumask were offline; otherwise, 0 if all executions of @fn
- * returned 0, any non zero return value if any returned non zero.
+ * -ENOENT if no work was queued; otherwise, 0 if all callbacks returned 0,
+ * or any nonzero return value if one or more callbacks failed.
  */
-static int stop_cpus(const struct cpumask *cpumask, cpu_stop_fn_t fn, void *arg,
-		     struct stop_machine_boot_trace *boot_trace)
+static int stop_cpus(const struct cpumask *cpumask, struct multi_stop_data *msdata)
 {
+	struct stop_machine_boot_trace *boot_trace = msdata->boot_trace;
 	int ret;
 
 	/* static works are used, process one request at a time */
 	stop_machine_boot_call_stamp(boot_trace, SM_BOOT_LOCK_WAIT);
 	mutex_lock(&stop_cpus_mutex);
 	stop_machine_boot_call_stamp(boot_trace, SM_BOOT_LOCKED);
-	ret = __stop_cpus(cpumask, fn, arg, boot_trace);
+	if (msdata->boot_result)
+		multi_stop_boot_prepare(cpumask, msdata);
+	if (msdata->boot_buckets) {
+		/* Make the initial bucket counts visible before the first ack. */
+		smp_store_release(&msdata->state, MULTI_STOP_PREPARE);
+	} else {
+		set_state(msdata, MULTI_STOP_PREPARE);
+	}
+	ret = __stop_cpus(cpumask, msdata);
+	if (msdata->boot_result)
+		multi_stop_boot_finish(cpumask, msdata);
 	mutex_unlock(&stop_cpus_mutex);
 	return ret;
 }
@@ -619,7 +783,8 @@ early_initcall(cpu_stop_init);
 
 static int __stop_machine_cpuslocked(cpu_stop_fn_t fn, void *data,
 				     const struct cpumask *cpus,
-				     struct stop_machine_boot_trace *boot_trace)
+				     struct stop_machine_boot_trace *boot_trace,
+				     struct stop_machine_boot_result *boot_result)
 {
 	struct multi_stop_data msdata = {
 		.fn = fn,
@@ -627,6 +792,7 @@ static int __stop_machine_cpuslocked(cpu_stop_fn_t fn, void *data,
 		.num_threads = num_online_cpus(),
 		.active_cpus = cpus,
 		.boot_trace = boot_trace,
+		.boot_result = boot_result,
 	};
 
 	lockdep_assert_cpus_held();
@@ -647,37 +813,58 @@ static int __stop_machine_cpuslocked(cpu_stop_fn_t fn, void *data,
 		ret = (*fn)(data);
 		local_irq_restore(flags);
 
+		if (boot_result) {
+			boot_result->requested = msdata.num_threads;
+			boot_result->participated = 1;
+			boot_result->callbacks = 1;
+			boot_result->closed = 1;
+			boot_result->fallback = -EOPNOTSUPP;
+			boot_result->verified = msdata.num_threads == 1;
+		}
+
 		return ret;
 	}
 
-	/* Set the initial state and stop all online cpus. */
-	set_state(&msdata, MULTI_STOP_PREPARE);
-	return stop_cpus(cpu_online_mask, multi_cpu_stop, &msdata, boot_trace);
+	return stop_cpus(cpu_online_mask, &msdata);
 }
 
 int stop_machine_cpuslocked(cpu_stop_fn_t fn, void *data,
 			    const struct cpumask *cpus)
 {
-	return __stop_machine_cpuslocked(fn, data, cpus, NULL);
+	return __stop_machine_cpuslocked(fn, data, cpus, NULL, NULL);
 }
 
-/* Only the admitted owner boot's all-CPU delayed cache rendezvous uses this. */
+/*
+ * The all-CPU delayed cache rendezvous may request tracing on owner boot
+ * and sharding only on admitted elastic boot. Rejection precedes dispatch.
+ */
 int stop_machine_boot_cpuslocked(cpu_stop_fn_t fn, void *data,
-				struct stop_machine_boot_trace *trace)
+				 struct stop_machine_boot_trace *trace,
+				 struct stop_machine_boot_result *result)
 {
 	int ret;
 
 	lockdep_assert_cpus_held();
 	if (trace)
 		trace->ran = false;
-	if (!trace || !trace->cpu || !trace->epoch ||
-	    system_state >= SYSTEM_RUNNING || !cpuhp_owner_active() ||
-	    !stop_machine_initialized)
+	if (result)
+		*result = (struct stop_machine_boot_result){};
+	if (READ_ONCE(system_state) >= SYSTEM_RUNNING ||
+	    (trace && (!trace->cpu || !trace->epoch)))
 		return -EOPNOTSUPP;
 
-	trace->ran = true;
+	if (result) {
+		if (!cpuhp_elastic_active())
+			return -EOPNOTSUPP;
+		result->ran = true;
+	} else if (!trace || !cpuhp_owner_active() || !stop_machine_initialized) {
+		return -EOPNOTSUPP;
+	}
+
+	if (trace)
+		trace->ran = true;
 	stop_machine_boot_call_stamp(trace, SM_BOOT_CALL_BEGIN);
-	ret = __stop_machine_cpuslocked(fn, data, cpu_online_mask, trace);
+	ret = __stop_machine_cpuslocked(fn, data, cpu_online_mask, trace, result);
 	stop_machine_boot_call_stamp(trace, SM_BOOT_CALL_END);
 	return ret;
 }
@@ -713,9 +900,7 @@ int stop_core_cpuslocked(unsigned int cpu, cpu_stop_fn_t fn, void *data)
 
 	lockdep_assert_cpus_held();
 
-	/* Set the initial state and stop all online cpus. */
-	set_state(&msdata, MULTI_STOP_PREPARE);
-	return stop_cpus(smt_mask, multi_cpu_stop, &msdata, NULL);
+	return stop_cpus(smt_mask, &msdata);
 }
 EXPORT_SYMBOL_GPL(stop_core_cpuslocked);
 #endif

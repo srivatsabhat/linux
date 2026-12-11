@@ -44,6 +44,22 @@ struct stop_machine_boot_trace {
 	bool ran;
 };
 
+/*
+ * Account for the frozen online mask, stopper entries, completed callbacks
+ * and IRQ restores, respectively. Bucket counts apply only to sharding.
+ */
+struct stop_machine_boot_result {
+	unsigned int requested;
+	unsigned int participated;
+	unsigned int callbacks;
+	unsigned int closed;
+	unsigned int buckets;
+	unsigned int closed_buckets;
+	int fallback;	/* Pre-dispatch reason for using the flat path, if any. */
+	bool ran;	/* Request accepted, even if dispatch or the callback failed. */
+	bool verified;
+};
+
 /* No trace-buffer access, printing or allocation in the rendezvous. */
 static __always_inline void
 stop_machine_boot_cpu_stamp(struct stop_machine_boot_trace *trace, int cpu,
@@ -73,11 +89,13 @@ stop_machine_boot_call_stamp(struct stop_machine_boot_trace *trace,
 
 #ifdef CONFIG_SMP
 int stop_machine_boot_cpuslocked(cpu_stop_fn_t fn, void *data,
-				struct stop_machine_boot_trace *trace);
+				 struct stop_machine_boot_trace *trace,
+				 struct stop_machine_boot_result *result);
 #else
 static inline int
 stop_machine_boot_cpuslocked(cpu_stop_fn_t fn, void *data,
-			    struct stop_machine_boot_trace *trace)
+			    struct stop_machine_boot_trace *trace,
+			    struct stop_machine_boot_result *result)
 {
 	return -EOPNOTSUPP;
 }
