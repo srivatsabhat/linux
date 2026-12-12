@@ -2813,16 +2813,18 @@ struct boot_owner_shard {
 	raw_spinlock_t lock;
 	struct list_head ready;
 	struct list_head prepare;
+	struct list_head idle_jobs;
 	unsigned int depth;
 } ____cacheline_aligned_in_smp;
 
 struct boot_owner_target {
 	struct list_head ready;
 	struct list_head prep;
+	struct list_head idle_job;
 	unsigned int cpu, shard, parent, owner, failure;
 	int idle_error;
 	bool eligible, claimed, full, pre_failed, ap_failed, undone;
-	bool idle_ready, listed, planned;
+	bool idle_ready, idle_queued, idle_last, listed, planned;
 };
 
 enum boot_ahead_state {
@@ -2862,12 +2864,12 @@ struct boot_owner {
 	unsigned int nr_shards, epoch;
 	atomic_t trace_ready, ahead_used, ahead_empty;
 	bool arch, creators, diagnostic, supplying;
-	bool elastic, permanent, preseed_only, preseed_closed;
+	bool elastic, idle_helpers, permanent, preseed_only, preseed_closed;
 	unsigned int first_cpu;
 	unsigned int retained;
 	unsigned long catalogue_generation;
 	u64 first_kick, first_full;
-	atomic_t elastic_ready, elastic_prepare;
+	atomic_t elastic_ready, elastic_prepare, elastic_idle;
 };
 
 static void owner_ahead_wake(struct boot_owner *b)
@@ -2924,7 +2926,8 @@ static bool owner_ready(struct boot_owner *b)
 	unsigned int i;
 
 	if (b->elastic)
-		return atomic_read(&b->elastic_ready) || atomic_read(&b->elastic_prepare);
+		return atomic_read(&b->elastic_ready) || atomic_read(&b->elastic_prepare) ||
+			(b->idle_helpers && !b->preseed_only && atomic_read(&b->elastic_idle));
 	for (i = 0; i < b->nr_shards; i++) {
 		struct boot_owner_shard *s = &b->shards[i];
 		unsigned long flags;
@@ -2955,19 +2958,24 @@ static void elastic_make_launchable(struct boot_owner *b, struct boot_owner_targ
 	atomic_inc(&b->elastic_ready);
 }
 
-static void __init elastic_idle_ready(struct boot_owner *b, unsigned int cpu)
+static void __init elastic_idle_complete(struct boot_owner *b, unsigned int cpu, int ret)
 {
 	struct boot_owner_target *t = &b->targets[cpu];
 	struct boot_owner_shard *s = &b->shards[t->shard];
 	unsigned long flags;
-	int ret;
 
-	ret = boot_idle_prepare_cpu(cpu);
 	raw_spin_lock_irqsave(&s->lock, flags);
+	if (b->idle_helpers && !ret)
+		t->idle_last = t->eligible && b->ahead[cpu].state == AHEAD_READY;
 	t->idle_error = ret;
 	t->idle_ready = true;
 	elastic_make_launchable(b, t);
 	raw_spin_unlock_irqrestore(&s->lock, flags);
+}
+
+static void __init elastic_idle_ready(struct boot_owner *b, unsigned int cpu)
+{
+	elastic_idle_complete(b, cpu, boot_idle_prepare_cpu(cpu));
 }
 
 static void owner_publish(struct boot_owner *b, unsigned int cpu,
@@ -3099,6 +3107,8 @@ static void __init owner_build_bundle(struct boot_owner *b, struct boot_owner_ta
 		a->state = AHEAD_READY;
 		owner_ahead_event(t->cpu, CPUHP_AHEAD_READY, a);
 	}
+	if (b->idle_helpers && !list_empty(&t->idle_job))
+		list_move(&t->idle_job, &b->shards[t->shard].idle_jobs);
 	if (b->elastic)
 		elastic_make_launchable(b, t);
 	raw_spin_unlock_irqrestore(&b->shards[t->shard].lock, flags);
@@ -5138,7 +5148,29 @@ elastic_prep_take(struct boot_owner *b, unsigned int id)
 		a->producer_pid = task_pid_nr(current);
 		atomic_dec(&b->elastic_prepare);
 		atomic_inc(&b->ahead_used);
+		/* A different FULL CPU can now build the idle task alongside this bundle. */
+		if (b->idle_helpers && !list_empty(&t->idle_job))
+			list_move(&t->idle_job, &s->idle_jobs);
 		owner_ahead_event(t->cpu, CPUHP_AHEAD_BUILD, a);
+	}
+	raw_spin_unlock_irqrestore(&s->lock, flags);
+	return t;
+}
+
+static struct boot_owner_target *__init
+elastic_idle_take(struct boot_owner *b, unsigned int id, bool prep_pending)
+{
+	struct boot_owner_shard *s = &b->shards[id];
+	struct boot_owner_target *t;
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&s->lock, flags);
+	t = list_first_entry_or_null(&s->idle_jobs, struct boot_owner_target, idle_job);
+	if (t && prep_pending && b->ahead[t->cpu].state == AHEAD_EMPTY)
+		t = NULL;
+	if (t) {
+		list_del_init(&t->idle_job);
+		atomic_dec(&b->elastic_idle);
 	}
 	raw_spin_unlock_irqrestore(&s->lock, flags);
 	return t;
@@ -5172,6 +5204,21 @@ static void __ref elastic_dispatch(struct boot_owner *b, unsigned int cpu)
 		}
 		if (b->preseed_only && READ_ONCE(b->preseed_closed))
 			break;
+		/* Non-seed idle jobs belong to the wave that can actually launch them. */
+		if (b->idle_helpers && !b->preseed_only &&
+		    atomic_read(&b->elastic_idle)) {
+			bool prep_pending = atomic_read(&b->elastic_prepare);
+
+			for (i = 0; !t && i < b->nr_shards; i++)
+				t = elastic_idle_take(b, (local + i) % b->nr_shards, prep_pending);
+			if (t) {
+				int ret = boot_idle_prepare_helper(t->cpu, cpu);
+
+				elastic_idle_complete(b, t->cpu, ret);
+				cond_resched();
+				continue;
+			}
+		}
 		if (atomic_read(&b->elastic_prepare)) {
 			for (i = 0; !t && i < b->nr_shards; i++)
 				t = elastic_prep_take(b, (local + i) % b->nr_shards);
@@ -5210,6 +5257,7 @@ static struct boot_owner *__init owner_alloc(struct boot_ready *ctx,
 	b->run = run;
 	b->nr_shards = nr_node_ids;
 	b->elastic = cpuhp_elastic_requested();
+	b->idle_helpers = b->elastic && boot_idle_helpers_enabled();
 	b->permanent = b->elastic && smpboot_elastic_catalogue_ok();
 	if (b->permanent)
 		b->catalogue_generation = smpboot_elastic_generation();
@@ -5232,6 +5280,7 @@ static struct boot_owner *__init owner_alloc(struct boot_ready *ctx,
 		raw_spin_lock_init(&b->shards[i].lock);
 		INIT_LIST_HEAD(&b->shards[i].ready);
 		INIT_LIST_HEAD(&b->shards[i].prepare);
+		INIT_LIST_HEAD(&b->shards[i].idle_jobs);
 	}
 	for (cpu = 0; cpu < nr_cpu_ids; cpu++) {
 		struct boot_owner_worker *w = &b->workers[cpu];
@@ -5247,6 +5296,7 @@ static struct boot_owner *__init owner_alloc(struct boot_ready *ctx,
 		t->shard = cpu_to_node(cpu);
 		INIT_LIST_HEAD(&t->ready);
 		INIT_LIST_HEAD(&t->prep);
+		INIT_LIST_HEAD(&t->idle_job);
 		if (b->ahead) {
 			struct boot_ahead *a = &b->ahead[cpu];
 
@@ -5279,6 +5329,11 @@ static void __init elastic_plan(struct boot_owner *b, unsigned int cpu)
 	t->planned = true;
 	list_add_tail(&t->prep, &s->prepare);
 	atomic_inc(&b->elastic_prepare);
+	if (b->idle_helpers && !t->idle_ready && !t->idle_queued) {
+		t->idle_queued = true;
+		list_add_tail(&t->idle_job, &s->idle_jobs);
+		atomic_inc(&b->elastic_idle);
+	}
 	raw_spin_unlock_irqrestore(&s->lock, flags);
 }
 
@@ -5339,8 +5394,8 @@ static void __init elastic_epoch(struct boot_owner *b, const struct cpumask *int
 	b->preseed_only = seed && b->permanent;
 	b->preseed_closed = false;
 	if (seed) {
-		elastic_plan(b, child);
 		elastic_idle_ready(b, child);
+		elastic_plan(b, child);
 	}
 	if (!seed || b->permanent) {
 		for_each_cpu(cpu, intended) {
@@ -5354,8 +5409,8 @@ static void __init elastic_epoch(struct boot_owner *b, const struct cpumask *int
 	/* Wake the existing bound CPUHP tasks directly; CPU0 stays available to PID1. */
 	for_each_cpu(cpu, &run->full)
 		owner_recruit(b, cpu);
-	/* PID1 owns fork_idle inheritance. Do useful work during the first kick. */
-	if (seed) {
+	/* In the original pipeline PID1 constructs the idle tasks itself. */
+	if (!b->idle_helpers && seed) {
 		if (!wait_event_timeout(onekick_wait,
 					READ_ONCE(b->first_kick) ||
 					!atomic_read_acquire(&b->workers[bp].enrolled),
@@ -5369,7 +5424,7 @@ static void __init elastic_epoch(struct boot_owner *b, const struct cpumask *int
 			cond_resched();
 		}
 	}
-	if (!seed) {
+	if (!b->idle_helpers && !seed) {
 		for_each_cpu(cpu, intended) {
 			if (b->targets[cpu].idle_ready)
 				continue;
@@ -5498,7 +5553,8 @@ static void __init owner_finish(struct boot_owner *b, const struct cpumask *inte
 		unsigned int binds, armed, sent, returned, pre_failed, ap_failed, undone, full;
 		unsigned int helpers, own_core, local, stolen, target_failed, registered;
 		unsigned int prep_jobs, prep_cpus, dual, prep_local, before_parent;
-		unsigned int before_seed, discarded;
+		unsigned int before_seed, discarded, idle_queued, idle_done;
+		unsigned int idle_failed, idle_cancelled, idle_last;
 	} c = {};
 	unsigned int cpu;
 
@@ -5534,6 +5590,22 @@ static void __init owner_finish(struct boot_owner *b, const struct cpumask *inte
 		c.full += b->targets[cpu].full;
 		if (b->elastic)
 			c.discarded += b->ahead[cpu].discarded;
+		if (b->idle_helpers) {
+			c.idle_queued += t->idle_queued;
+			c.idle_last += t->idle_last;
+			if (t->idle_queued && t->idle_ready) {
+				c.idle_done++;
+				c.idle_failed += !!t->idle_error;
+			}
+			/* No actor survives the join. A failed seed can leave unstarted jobs. */
+			if (!list_empty(&t->idle_job)) {
+				if (t->full || t->claimed)
+					panic("CPUHP elastic: CPU%u has a live idle job", cpu);
+				list_del_init(&t->idle_job);
+				atomic_dec(&b->elastic_idle);
+				c.idle_cancelled++;
+			}
+		}
 		c.ap_failed += b->targets[cpu].ap_failed;
 		c.undone += b->targets[cpu].undone;
 		c.target_failed += b->targets[cpu].pre_failed;
@@ -5559,6 +5631,13 @@ static void __init owner_finish(struct boot_owner *b, const struct cpumask *inte
 		c.entered, c.exited, c.helpers, b->workers[get_boot_cpu_id()].claims,
 		c.own_core, c.local, c.stolen, atomic_read(&b->run->outstanding));
 	owner_ahead_finish(b, intended);
+	if (b->idle_helpers) {
+		if (atomic_read(&b->elastic_idle) ||
+		    c.idle_queued != c.idle_done + c.idle_cancelled)
+			panic("CPUHP elastic: idle job accounting did not drain");
+		pr_info("CPUHP idle gates: jobs=%u completed=%u failed=%u cancelled=%u pending=0 idle_last=%u\n",
+			c.idle_queued, c.idle_done, c.idle_failed, c.idle_cancelled, c.idle_last);
+	}
 	if (b->elastic) {
 		u64 start = smp_boot_start_stamp();
 

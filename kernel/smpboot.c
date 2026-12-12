@@ -3,14 +3,24 @@
  * Common SMP CPU bringup/teardown functions
  */
 #include <linux/atomic.h>
+#include <linux/cgroup.h>
+#include <linux/completion.h>
 #include <linux/cpu.h>
+#include <linux/cred.h>
 #include <linux/err.h>
+#include <linux/fs_struct.h>
 #include <linux/smp.h>
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/list.h>
+#include <linux/mempolicy.h>
+#include <linux/nsproxy.h>
+#include <linux/pid_namespace.h>
+#include <linux/seccomp.h>
 #include <linux/slab.h>
 #include <linux/sched.h>
+#include <linux/sched/exec_state.h>
+#include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include <linux/export.h>
 #include <linux/kernel.h>
@@ -19,9 +29,28 @@
 #include <linux/kthread.h>
 #include <linux/smpboot.h>
 
+#ifdef CONFIG_X86_64
+#include <asm/processor.h>
+#include <asm/segment.h>
+#endif
+
 #include "boot-kthread.h"
 #include "boot-prep.h"
 #include "smpboot.h"
+
+static bool idle_helpers_requested __initdata;
+
+static int __init idle_helpers_setup(char *arg)
+{
+	int ret = arg ? kstrtobool(arg, &idle_helpers_requested) : -EINVAL;
+
+#if !defined(CONFIG_GENERIC_SMP_IDLE_THREAD) || !defined(HAVE_CPUHP_BOOT_PREFETCH)
+	if (!ret && idle_helpers_requested)
+		pr_info("CPUHP idle helpers declined: unsupported kernel configuration\n");
+#endif
+	return ret;
+}
+early_param("cpuhp.idle_helpers", idle_helpers_setup);
 
 #ifdef CONFIG_GENERIC_SMP_IDLE_THREAD
 /*
@@ -34,7 +63,7 @@ struct task_struct *idle_thread_get(unsigned int cpu)
 {
 	struct task_struct *tsk;
 
-	/* Pairs with idle_init() for the target's completed fork. */
+	/* Pairs with idle_init_from() for the target's completed fork. */
 	tsk = smp_load_acquire(per_cpu_ptr(&idle_threads, cpu));
 	if (!tsk)
 		return ERR_PTR(-ENOMEM);
@@ -47,22 +76,27 @@ void __init idle_thread_set_boot_cpu(void)
 }
 
 /**
- * idle_init - Initialize the idle thread for a cpu
+ * idle_init_from - Initialize the idle thread for a cpu
  * @cpu:	The cpu for which the idle thread should be initialized
+ * @leader:	PID1 for a constructor thread, NULL for an ordinary idle fork
  *
  * Creates the thread if it does not exist.
  *
  * Return: 0 on success or a fork error.
  */
-static int __init idle_init(unsigned int cpu)
+static int __init idle_init_from(unsigned int cpu, struct task_struct *leader)
 {
 	struct task_struct **slot = per_cpu_ptr(&idle_threads, cpu);
 	struct task_struct *tsk;
 
-	if (*slot)
-		return 0;
+	if (READ_ONCE(*slot))
+		return leader ? -EALREADY : 0;
 
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+	tsk = leader ? fork_idle_helper(cpu, leader) : fork_idle(cpu);
+#else
 	tsk = fork_idle(cpu);
+#endif
 	if (IS_ERR(tsk)) {
 		pr_err("SMP: fork_idle() failed for CPU %u\n", cpu);
 		return PTR_ERR(tsk);
@@ -72,20 +106,51 @@ static int __init idle_init(unsigned int cpu)
 	return 0;
 }
 
+static int __init idle_init(unsigned int cpu)
+{
+	return idle_init_from(cpu, NULL);
+}
+
 #ifdef HAVE_CPUHP_BOOT_PREFETCH
+static bool __init boot_idle_actor_ok(unsigned int cpu);
+
 struct boot_idle_target {
 	u64 start, end;
-	enum { BOOT_IDLE_EMPTY, BOOT_IDLE_READY, BOOT_IDLE_TAKEN } state;
+	unsigned int begin_order, end_order;
+	enum { BOOT_IDLE_EMPTY, BOOT_IDLE_BUILDING, BOOT_IDLE_READY, BOOT_IDLE_TAKEN } state;
+	unsigned int creator;
+	bool via_helper;
+};
+
+struct boot_idle_helper {
+	struct list_head node;
+	struct task_struct *task;
+	struct completion ready, exiting;
+	int startup_error;
+	bool bootstrap;
+};
+
+struct boot_idle_job {
+	struct list_head node;
+	struct completion done;
+	unsigned int target, actor;
+	int error;
 };
 
 static struct {
 	struct boot_idle_target *targets;
 	struct task_struct *coordinator;
+	struct list_head helpers, jobs;
+	unsigned int nr_helpers, available, growing, queued, outstanding;
 	u64 first_kick, first_full;
 	unsigned int filled, failures;
-	atomic_t bad;
-	bool finished, fallback;
+	atomic_t bad, requests, helper_failures, context_bad, publication_bad;
+	atomic_t construction_order, growth_failures;
+	bool finished, fallback, admitted, stopping;
 } boot_idle __initdata;
+
+static __initdata DEFINE_MUTEX(boot_idle_helpers_lock);
+static __initdata DECLARE_WAIT_QUEUE_HEAD(boot_idle_helpers_wait);
 
 static bool __init boot_idle_pinned(void)
 {
@@ -95,17 +160,339 @@ static bool __init boot_idle_pinned(void)
 		current->nr_cpus_allowed == 1 && cpumask_test_cpu(bp, current->cpus_ptr);
 }
 
+static bool __init boot_idle_arch_ok(struct task_struct *leader)
+{
+	struct thread_struct *t = &current->thread, *l = &leader->thread;
+	unsigned short ds, es;
+
+	current_save_fsgs();
+	savesegment(ds, ds);
+	savesegment(es, es);
+	return !t->fsindex && !t->gsindex && !t->fsbase && !t->gsbase &&
+	       !l->fsindex && !l->gsindex && !l->fsbase && !l->gsbase &&
+	       !t->io_bitmap && !l->io_bitmap && !t->iopl_emul && !l->iopl_emul &&
+	       (current == leader || (ds == READ_ONCE(l->ds) && es == READ_ONCE(l->es))) &&
+	       !memcmp(t->tls_array, l->tls_array, sizeof(t->tls_array));
+}
+
+/* The real PID1 thread must still have the audited, pre-exec context. */
+static bool __init boot_idle_context_ok(struct task_struct *leader)
+{
+	struct task_struct *tsk = current;
+
+	if (system_state != SYSTEM_SCHEDULING || tsk->group_leader != leader ||
+	    leader->group_leader != leader || !is_global_init(leader) ||
+	    !cpumask_equal(leader->cpus_ptr, cpumask_of(get_boot_cpu_id())) ||
+	    ((tsk->flags ^ READ_ONCE(leader->flags)) & ~(PF_SUPERPRIV | PF_NPROC_EXCEEDED)) ||
+	    (tsk->flags & (PF_KTHREAD | PF_EXITING | PF_MEMALLOC | PF_WQ_WORKER |
+			   PF_USER_WORKER | PF_IO_WORKER | PF_IDLE)) ||
+	    tsk->mm || leader->mm || tsk->active_mm != &init_mm ||
+	    tsk->nsproxy != &init_nsproxy || tsk->nsproxy != leader->nsproxy ||
+	    task_active_pid_ns(tsk) != &init_pid_ns ||
+	    tsk->fs != leader->fs || tsk->fs != tsk->real_fs ||
+	    leader->fs != leader->real_fs || tsk->files != leader->files ||
+	    tsk->signal != leader->signal || tsk->sighand != leader->sighand ||
+	    tsk->ptrace || leader->ptrace || tsk->ptracer_cred || leader->ptracer_cred ||
+	    tsk->jobctl || leader->jobctl ||
+	    rcu_access_pointer(tsk->real_parent) != rcu_access_pointer(leader->real_parent) ||
+	    rcu_access_pointer(leader->parent) != &init_task ||
+	    rcu_access_pointer(tsk->parent) != &init_task ||
+	    !sigequalsets(&tsk->blocked, &leader->blocked) ||
+	    !sigequalsets(&tsk->real_blocked, &leader->real_blocked) ||
+	    seccomp_mode(&tsk->seccomp) != SECCOMP_MODE_DISABLED ||
+	    seccomp_mode(&leader->seccomp) != SECCOMP_MODE_DISABLED ||
+	    tsk->cred != tsk->real_cred || tsk->cred != leader->cred ||
+	    leader->cred != leader->real_cred ||
+	    rcu_access_pointer(tsk->exec_state) != rcu_access_pointer(leader->exec_state) ||
+	    tsk->io_context || leader->io_context || tsk->personality != leader->personality ||
+	    tsk->timer_slack_ns != leader->timer_slack_ns ||
+	    tsk->atomic_flags != leader->atomic_flags ||
+	    tsk->policy != SCHED_NORMAL || tsk->policy != leader->policy ||
+	    tsk->normal_prio != leader->normal_prio || tsk->static_prio != leader->static_prio ||
+	    tsk->rt_priority || leader->rt_priority || tsk->sched_reset_on_fork ||
+	    leader->sched_reset_on_fork || tsk->sched_class != leader->sched_class ||
+	    tsk->se.custom_slice != leader->se.custom_slice ||
+	    tsk->se.load.weight != leader->se.load.weight ||
+	    tsk->cpus_ptr != &tsk->cpus_mask || leader->cpus_ptr != &leader->cpus_mask ||
+	    tsk->user_cpus_ptr || leader->user_cpus_ptr || tsk->migration_disabled ||
+	    !boot_idle_arch_ok(leader))
+		return false;
+#ifdef CONFIG_X86_MCE
+	if (tsk->mce_count || READ_ONCE(leader->mce_count))
+		return false;
+#endif
+#ifdef CONFIG_KEYS
+	/* CLONE_THREAD shares the complete cred only without a thread keyring. */
+	if (current_cred()->thread_keyring)
+		return false;
+#endif
+#ifdef CONFIG_CPUSETS
+	if (!nodes_equal(tsk->mems_allowed, leader->mems_allowed))
+		return false;
+#endif
+#ifdef CONFIG_NUMA
+	if (!mpol_equal(tsk->mempolicy, leader->mempolicy))
+		return false;
+#endif
+#ifdef CONFIG_PERF_EVENTS
+	if (tsk->perf_event_ctxp || leader->perf_event_ctxp)
+		return false;
+#endif
+#ifdef CONFIG_AUDIT
+	if (!uid_eq(tsk->loginuid, leader->loginuid) || tsk->sessionid != leader->sessionid)
+		return false;
+#endif
+#ifdef CONFIG_IO_URING
+	if (tsk->io_uring || leader->io_uring || tsk->io_uring_restrict ||
+	    leader->io_uring_restrict)
+		return false;
+#endif
+#ifdef CONFIG_UCLAMP_TASK
+	if (memcmp(tsk->uclamp_req, leader->uclamp_req, sizeof(tsk->uclamp_req)))
+		return false;
+#endif
+#ifdef CONFIG_SCHED_CORE
+	if (tsk->core_cookie || leader->core_cookie)
+		return false;
+#endif
+#ifdef CONFIG_CGROUPS
+	if (tsk->no_cgroup_migration != leader->no_cgroup_migration ||
+	    tsk->frozen || leader->frozen)
+		return false;
+	scoped_guard(rcu) {
+		if (task_css_set(tsk) != &init_css_set || task_css_set(leader) != &init_css_set)
+			return false;
+	}
+#endif
+#ifdef CONFIG_X86_USER_SHADOW_STACK
+	if (tsk->thread.features || leader->thread.features)
+		return false;
+#endif
+	return !task_sigpending(tsk) && !task_sigpending(leader);
+}
+
+static int __init boot_idle_construct(unsigned int cpu, struct task_struct *leader)
+{
+	struct boot_idle_target *t = &boot_idle.targets[cpu];
+	int ret;
+
+	if (WARN_ON_ONCE(cpu_online(cpu) || cpu_active(cpu) ||
+			 READ_ONCE(per_cpu(idle_threads, cpu)) ||
+			 cmpxchg(&t->state, BOOT_IDLE_EMPTY, BOOT_IDLE_BUILDING) !=
+			 BOOT_IDLE_EMPTY)) {
+		atomic_inc(&boot_idle.publication_bad);
+		atomic_inc(&boot_idle.bad);
+		return -EBUSY;
+	}
+	t->start = smp_boot_stamp();
+	t->creator = raw_smp_processor_id();
+	if (boot_idle.admitted)
+		t->begin_order = atomic_inc_return(&boot_idle.construction_order);
+	ret = idle_init_from(cpu, leader);
+	if (boot_idle.admitted)
+		t->end_order = atomic_inc_return(&boot_idle.construction_order);
+	if (ret) {
+		/* Return the unpublished slot to the post-join fallback. */
+		smp_store_release(&t->state, BOOT_IDLE_EMPTY);
+		return ret;
+	}
+	t->end = smp_boot_stamp();
+	t->via_helper = !!leader;
+	/* Publish READY only after the PID-zero fork and init_idle() completed. */
+	smp_store_release(&t->state, BOOT_IDLE_READY);
+	return 0;
+}
+
+static int __init boot_idle_helper_thread(void *arg);
+
+/* Constructors are real PID1 threads and can in turn clone another one. */
+static struct boot_idle_helper * __init boot_idle_spawn(bool bootstrap)
+{
+	struct boot_idle_helper *h;
+	struct task_struct *task;
+	int ret;
+
+	h = kzalloc_obj(*h);
+	if (!h)
+		return ERR_PTR(-ENOMEM);
+	init_completion(&h->ready);
+	init_completion(&h->exiting);
+	h->bootstrap = bootstrap;
+	task = boot_idle_fork_thread(boot_idle.coordinator, boot_idle_helper_thread, h);
+	if (IS_ERR(task)) {
+		ret = PTR_ERR(task);
+		kfree(h);
+		return ERR_PTR(ret);
+	}
+	h->task = get_task_struct(task);
+	scoped_guard(mutex, &boot_idle_helpers_lock) {
+		list_add_tail(&h->node, &boot_idle.helpers);
+		boot_idle.nr_helpers++;
+		boot_idle.available++;
+	}
+	wake_up_new_task(task);
+	return h;
+}
+
+static bool __init boot_idle_supply(void)
+{
+	bool grow;
+
+	scoped_guard(mutex, &boot_idle_helpers_lock) {
+		grow = !boot_idle.stopping &&
+			boot_idle.queued > boot_idle.available + boot_idle.growing;
+		boot_idle.growing += grow;
+	}
+	if (!grow)
+		return false;
+	if (IS_ERR(boot_idle_spawn(false)))
+		atomic_inc(&boot_idle.growth_failures);
+	scoped_guard(mutex, &boot_idle_helpers_lock)
+		boot_idle.growing--;
+	return true;
+}
+
+static int __init boot_idle_helper_thread(void *arg)
+{
+	struct boot_idle_helper *h = arg;
+	struct task_struct *leader = boot_idle.coordinator;
+
+	current->flags |= PF_NO_SETAFFINITY;
+	if (h->bootstrap) {
+		h->startup_error = boot_idle_context_ok(leader) ? 0 : -EPERM;
+		complete(&h->ready);
+	}
+	for (;;) {
+		struct boot_idle_job *job;
+		unsigned int cpu;
+		bool grew = false;
+		int ret;
+
+		wait_event_idle_exclusive(boot_idle_helpers_wait,
+			READ_ONCE(boot_idle.queued) || READ_ONCE(boot_idle.stopping));
+		scoped_guard(mutex, &boot_idle_helpers_lock) {
+			job = list_first_entry_or_null(&boot_idle.jobs, struct boot_idle_job, node);
+			if (job) {
+				list_del(&job->node);
+				WRITE_ONCE(boot_idle.queued, boot_idle.queued - 1);
+				boot_idle.available--;
+			} else if (boot_idle.stopping) {
+				goto exit;
+			}
+		}
+		/* Another woken constructor can take the last job before we lock. */
+		if (!job)
+			continue;
+		cpu = job->actor;
+		ret = set_cpus_allowed_ptr(current, cpumask_of(cpu));
+		if (!ret && (raw_smp_processor_id() != cpu || !cpu_active(cpu) ||
+			     !cpumask_equal(current->cpus_ptr, cpumask_of(cpu)) ||
+			     !boot_idle_context_ok(leader)))
+			ret = -EXDEV;
+		if (!ret) {
+			/* Add supply only for jobs already posted by FULL actors. */
+			grew = boot_idle_supply();
+			if (grew && unlikely(!boot_idle_context_ok(leader)))
+				ret = -EXDEV;
+		}
+		if (ret)
+			atomic_inc(&boot_idle.context_bad);
+		job->error = ret ?: boot_idle_construct(job->target, leader);
+		/* Also catch demand that arrived while a fork was in progress. */
+		if (!grew && !ret && READ_ONCE(boot_idle.queued))
+			boot_idle_supply();
+		scoped_guard(mutex, &boot_idle_helpers_lock) {
+			boot_idle.available++;
+			WRITE_ONCE(boot_idle.outstanding, boot_idle.outstanding - 1);
+		}
+		complete(&job->done);
+		if (unlikely(READ_ONCE(boot_idle.stopping)))
+			wake_up_all(&boot_idle_helpers_wait);
+	}
+exit:
+	complete(&h->exiting);
+	do_exit(0);
+}
+
+static void __init boot_idle_helpers_stop(void)
+{
+	struct boot_idle_helper *h, *next;
+
+	scoped_guard(mutex, &boot_idle_helpers_lock) {
+		if (!boot_idle.nr_helpers || boot_idle.stopping)
+			return;
+		WRITE_ONCE(boot_idle.stopping, true);
+	}
+	wake_up_all(&boot_idle_helpers_wait);
+	/* The CPU writer has joined its actors; also close the pool itself. */
+	wait_event(boot_idle_helpers_wait, !READ_ONCE(boot_idle.outstanding));
+	/* Every growth reservation belongs to a dequeued, outstanding job. */
+	WARN_ON_ONCE(boot_idle.growing || boot_idle.queued ||
+		     boot_idle.available != boot_idle.nr_helpers);
+	list_for_each_entry_safe(h, next, &boot_idle.helpers, node) {
+		wait_for_completion(&h->exiting);
+		/* The completion precedes do_exit(); also wait for the last switch. */
+		while (!wait_task_inactive(h->task, TASK_DEAD))
+			schedule_timeout_uninterruptible(1);
+		put_task_struct(h->task);
+		list_del(&h->node);
+		kfree(h);
+	}
+	if (WARN_ON_ONCE(READ_ONCE(boot_idle.coordinator->signal->nr_threads) != 1))
+		atomic_inc(&boot_idle.context_bad);
+}
+
+static void __init boot_idle_helpers_start(void)
+{
+	struct boot_idle_helper *h;
+	int ret;
+
+	if (!idle_helpers_requested)
+		return;
+	if (!boot_idle_context_ok(current) || current->signal->nr_threads != 1) {
+		pr_info("CPUHP idle helpers declined: unsupported pre-exec PID1 context\n");
+		return;
+	}
+	INIT_LIST_HEAD(&boot_idle.helpers);
+	INIT_LIST_HEAD(&boot_idle.jobs);
+	h = boot_idle_spawn(true);
+	ret = PTR_ERR_OR_ZERO(h);
+	if (!ret) {
+		wait_for_completion(&h->ready);
+		ret = h->startup_error;
+	}
+	if (ret) {
+		boot_idle_helpers_stop();
+		pr_info("CPUHP idle helpers declined: constructor startup failed (%d)\n", ret);
+		return;
+	}
+	WRITE_ONCE(boot_idle.admitted, true);
+	pr_info("CPUHP idle helpers admitted: demand-driven PID1 constructors\n");
+}
+
+bool __init boot_idle_helpers_enabled(void)
+{
+	return READ_ONCE(boot_idle.admitted) && !READ_ONCE(boot_idle.stopping);
+}
+
 static bool __init boot_idle_defer(void)
 {
 	if (IS_ENABLED(CONFIG_KGDB) || IS_ENABLED(CONFIG_PREEMPT_RT) ||
 	    !cpuhp_elastic_requested() || setup_max_cpus <= 1 ||
-	    num_online_cpus() != 1 || num_present_cpus() <= 1 || !boot_idle_pinned())
+	    num_online_cpus() != 1 || num_present_cpus() <= 1 || !boot_idle_pinned()) {
+		if (idle_helpers_requested)
+			pr_info("CPUHP idle helpers declined: requires elastic auto and single-CPU pre-exec PID1\n");
 		return false;
+	}
 
 	boot_idle.targets = kvcalloc(nr_cpu_ids, sizeof(*boot_idle.targets), GFP_KERNEL);
-	if (!boot_idle.targets)
+	if (!boot_idle.targets) {
+		if (idle_helpers_requested)
+			pr_info("CPUHP idle helpers declined: target inventory unavailable\n");
 		return false;
+	}
 	boot_idle.coordinator = current;
+	boot_idle_helpers_start();
 	return true;
 }
 
@@ -127,23 +514,58 @@ int __init boot_idle_prepare_cpu(unsigned int cpu)
 	}
 
 	t = &boot_idle.targets[cpu];
-	if (cpu == get_boot_cpu_id() || READ_ONCE(t->state) != BOOT_IDLE_EMPTY)
+	/* A retained, initialized slot may be visible across the SMT writer gap. */
+	if (cpu == get_boot_cpu_id() || smp_load_acquire(&t->state) >= BOOT_IDLE_READY)
 		return 0;
 	if (WARN_ON_ONCE(boot_idle.finished)) {
 		atomic_inc(&boot_idle.bad);
 		return -EINVAL;
 	}
 
-	t->start = smp_boot_stamp();
-	ret = idle_init(cpu);
-	if (ret) {
+	ret = boot_idle_construct(cpu, NULL);
+	if (ret)
 		boot_idle.failures++;
-		return ret;
+	return ret;
+}
+
+/* The caller owns the job and keeps the CPU writer pinned until it returns. */
+int __init boot_idle_prepare_helper(unsigned int cpu, unsigned int actor_cpu)
+{
+	struct boot_idle_job job = { .target = cpu, .actor = actor_cpu };
+	int ret;
+
+	if (!boot_idle_helpers_enabled())
+		return -EOPNOTSUPP;
+	atomic_inc(&boot_idle.requests);
+	if (WARN_ON_ONCE(cpu >= nr_cpu_ids || !cpu_possible(cpu) ||
+			 actor_cpu >= nr_cpu_ids || actor_cpu != raw_smp_processor_id() ||
+			 !cpu_online(actor_cpu) || !cpu_active(actor_cpu) ||
+			 !boot_idle_actor_ok(actor_cpu) || !cpuhp_elastic_active() ||
+			 !cpumask_equal(current->cpus_ptr, cpumask_of(actor_cpu)) ||
+			 irqs_disabled() || in_atomic())) {
+		atomic_inc(&boot_idle.context_bad);
+		ret = -EINVAL;
+		goto failed;
 	}
-	t->end = smp_boot_stamp();
-	/* Publish the completed fork before the owner can look up its idle task. */
-	smp_store_release(&t->state, BOOT_IDLE_READY);
-	return 0;
+	might_sleep();
+	init_completion(&job.done);
+	scoped_guard(mutex, &boot_idle_helpers_lock) {
+		if (boot_idle.stopping) {
+			ret = -ESHUTDOWN;
+			goto failed;
+		}
+		list_add_tail(&job.node, &boot_idle.jobs);
+		WRITE_ONCE(boot_idle.queued, boot_idle.queued + 1);
+		WRITE_ONCE(boot_idle.outstanding, boot_idle.outstanding + 1);
+	}
+	wake_up(&boot_idle_helpers_wait);
+	wait_for_completion(&job.done);
+	ret = job.error;
+	if (!ret)
+		return 0;
+failed:
+	atomic_inc(&boot_idle.helper_failures);
+	return ret;
 }
 
 void __init boot_idle_finish(void)
@@ -157,6 +579,7 @@ void __init boot_idle_finish(void)
 		return;
 	}
 
+	boot_idle_helpers_stop();
 	boot_idle.finished = true;
 	for_each_possible_cpu(cpu) {
 		if (cpu == get_boot_cpu_id() || per_cpu(idle_threads, cpu))
@@ -184,6 +607,40 @@ void __init boot_idle_launch_stamps(u64 first_kick, u64 first_full)
 	boot_idle.first_full = first_full;
 }
 
+/* Reduce successful full-fork intervals; no wall clock or queue depth needed. */
+static unsigned int __init boot_idle_peak(void)
+{
+	unsigned int cpu, i, peak = 0, edges = atomic_read(&boot_idle.construction_order);
+	s8 *delta;
+	int active = 0;
+
+	if (!edges)
+		return 0;
+	delta = kvcalloc(edges + 1, sizeof(*delta), GFP_KERNEL);
+	if (!delta)
+		return UINT_MAX;
+	for_each_possible_cpu(cpu) {
+		struct boot_idle_target *t = &boot_idle.targets[cpu];
+
+		if (t->state < BOOT_IDLE_READY)
+			continue;
+		if (WARN_ON_ONCE(!t->begin_order || t->begin_order >= t->end_order ||
+				 t->end_order > edges)) {
+			peak = UINT_MAX;
+			goto out;
+		}
+		delta[t->begin_order] = 1;
+		delta[t->end_order] = -1;
+	}
+	for (i = 1; i <= edges; i++) {
+		active += delta[i];
+		peak = max_t(unsigned int, peak, active);
+	}
+out:
+	kvfree(delta);
+	return peak;
+}
+
 /* All owners are joined before smp_init() reports and frees this episode. */
 void __init boot_idle_report(const char *clock)
 {
@@ -195,7 +652,7 @@ void __init boot_idle_report(const char *clock)
 	for_each_possible_cpu(cpu) {
 		struct boot_idle_target *t = &boot_idle.targets[cpu];
 
-		if (t->state == BOOT_IDLE_EMPTY)
+		if (t->state < BOOT_IDLE_READY)
 			continue;
 		prepared++;
 		if (t->state != BOOT_IDLE_TAKEN)
@@ -207,8 +664,36 @@ void __init boot_idle_report(const char *clock)
 	}
 	pr_info("CPUHP idle pipeline: version=1 deferred=1 pid=%d possible=%u prepared=%u consumed=%u filled=%u failures=%u bad=%d overlap=%u first_kick_ns=%llu first_full_ns=%llu fallback=%u clock=%s\n",
 		task_pid_nr(boot_idle.coordinator), num_possible_cpus() - 1, prepared, consumed,
-		boot_idle.filled, boot_idle.failures, atomic_read(&boot_idle.bad), overlap,
+		boot_idle.filled, boot_idle.failures + atomic_read(&boot_idle.helper_failures),
+		atomic_read(&boot_idle.bad), overlap,
 		kick, full, boot_idle.fallback, clock);
+	if (idle_helpers_requested) {
+		static cpumask_t creators __initdata;
+		unsigned int helper = 0, bp = 0, boot_cpu = get_boot_cpu_id();
+		unsigned int peak = boot_idle_peak();
+		int requests = atomic_read(&boot_idle.requests);
+		int failures = atomic_read(&boot_idle.helper_failures);
+
+		for_each_possible_cpu(cpu) {
+			struct boot_idle_target *t = &boot_idle.targets[cpu];
+
+			if (t->state < BOOT_IDLE_READY)
+				continue;
+			cpumask_set_cpu(t->creator, &creators);
+			helper += t->via_helper;
+			bp += t->creator == boot_cpu;
+		}
+		if (WARN_ON_ONCE(requests != helper + failures || boot_idle.outstanding ||
+				 boot_idle.queued || boot_idle.growing))
+			atomic_inc(&boot_idle.publication_bad);
+		pr_info("CPUHP idle helpers: version=1 admitted=%u constructors=%u pid1=%u helper=%u boot_cpu_targets=%u nonboot_targets=%u create_cpus=%u peak=%u peak_valid=%u requests=%d failures=%d growth_failures=%d context_bad=%d publish_bad=%d filled=%u fallback=%u\n",
+			boot_idle.admitted, boot_idle.nr_helpers, prepared - helper, helper,
+			bp, prepared - bp, cpumask_weight(&creators), peak == UINT_MAX ? 0 : peak,
+			peak != UINT_MAX, requests, failures,
+			atomic_read(&boot_idle.growth_failures),
+			atomic_read(&boot_idle.context_bad), atomic_read(&boot_idle.publication_bad),
+			boot_idle.filled, boot_idle.fallback);
+	}
 	kvfree(boot_idle.targets);
 	boot_idle.targets = NULL;
 }
@@ -246,6 +731,7 @@ int __init boot_owner_idle_prepare(unsigned int cpu)
 	/* Never look up a deferred idle task before its per-target publication. */
 	if (targets && WARN_ON_ONCE(cmpxchg_acquire(&targets[cpu].state, BOOT_IDLE_READY,
 						  BOOT_IDLE_TAKEN) != BOOT_IDLE_READY)) {
+		atomic_inc(&boot_idle.publication_bad);
 		atomic_inc(&boot_idle.bad);
 		return -EINVAL;
 	}
@@ -391,6 +877,20 @@ static int smpboot_thread_fn(void *data)
 		}
 	}
 }
+
+#if defined(CONFIG_GENERIC_SMP_IDLE_THREAD) && defined(HAVE_CPUHP_BOOT_PREFETCH)
+static bool __init boot_idle_actor_ok(unsigned int cpu)
+{
+	struct smpboot_thread_data *td;
+
+	if (!kthread_is_per_cpu(current) || kthread_func(current) != smpboot_thread_fn)
+		return false;
+	td = kthread_data(current);
+	return td && td->cpu == cpu && td->status == HP_THREAD_ACTIVE &&
+		current == READ_ONCE(*per_cpu_ptr(td->ht->store, cpu)) &&
+		!strcmp(td->ht->thread_comm, "cpuhp/%u");
+}
+#endif
 
 static void smpboot_stop_unpublished(struct task_struct *tsk)
 {

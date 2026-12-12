@@ -2,6 +2,8 @@
 #ifndef SMPBOOT_H
 #define SMPBOOT_H
 
+#include <linux/errno.h>
+
 #include "boot-prep.h"
 
 struct task_struct;
@@ -21,13 +23,25 @@ u64 __init smp_boot_start_stamp(void);
 #endif
 
 #if defined(CONFIG_GENERIC_SMP_IDLE_THREAD) && defined(HAVE_CPUHP_BOOT_PREFETCH)
+bool __init boot_idle_helpers_enabled(void);
 int __init boot_idle_prepare_cpu(unsigned int cpu);
+/* Called by the enlisted FULL CPUHP actor, with exclusive ownership of cpu. */
+int __init boot_idle_prepare_helper(unsigned int cpu, unsigned int actor_cpu);
 void __init boot_idle_fallback(void);
 void __init boot_idle_finish(void);
 void __init boot_idle_launch_stamps(u64 first_kick, u64 first_full);
 void __init boot_idle_report(const char *clock);
+
+struct task_struct * __init boot_idle_fork_thread(struct task_struct *leader,
+						 int (*fn)(void *), void *arg);
+struct task_struct * __init fork_idle_helper(int cpu, struct task_struct *leader);
 #else
+static inline bool boot_idle_helpers_enabled(void) { return false; }
 static inline int boot_idle_prepare_cpu(unsigned int cpu) { return 0; }
+static inline int boot_idle_prepare_helper(unsigned int cpu, unsigned int actor_cpu)
+{
+	return -EOPNOTSUPP;
+}
 static inline void boot_idle_fallback(void) { }
 static inline void boot_idle_finish(void) { }
 static inline void boot_idle_launch_stamps(u64 first_kick, u64 first_full) { }

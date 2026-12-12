@@ -119,6 +119,7 @@
 
 /* For dup_mmap(). */
 #include "../mm/internal.h"
+#include "smpboot.h"
 
 #include <trace/events/sched.h>
 
@@ -2018,11 +2019,12 @@ static bool need_futex_hash_allocate_default(u64 clone_flags)
  * parts of the process environment (as per the clone
  * flags). The actual kick-off is left to the caller.
  */
-__latent_entropy struct task_struct *copy_process(
+static __latent_entropy struct task_struct *copy_process_internal(
 					struct pid *pid,
 					int trace,
 					int node,
-					struct kernel_clone_args *args)
+					struct kernel_clone_args *args,
+					struct task_struct *idle_leader)
 {
 	int pidfd = -1, retval;
 	struct task_struct *p;
@@ -2285,6 +2287,16 @@ __latent_entropy struct task_struct *copy_process(
 
 	unwind_task_init(p);
 
+	/* Keep the leader's initial policy parameters, not the running helper's. */
+	if (unlikely(idle_leader)) {
+		p->cpus_mask = idle_leader->cpus_mask;
+		p->nr_cpus_allowed = idle_leader->nr_cpus_allowed;
+		p->max_allowed_capacity = READ_ONCE(idle_leader->max_allowed_capacity);
+		p->se.slice = READ_ONCE(idle_leader->se.slice);
+		p->recent_used_cpu = READ_ONCE(idle_leader->recent_used_cpu);
+		p->dl_server = NULL;
+	}
+
 	/* Perform scheduler related setup. Assign this task to a CPU. */
 	retval = sched_fork(clone_flags, p);
 	if (retval)
@@ -2468,8 +2480,17 @@ __latent_entropy struct task_struct *copy_process(
 	 */
 	write_lock_irq(&tasklist_lock);
 
-	/* CLONE_PARENT re-uses the old parent */
-	if (clone_flags & (CLONE_PARENT|CLONE_THREAD)) {
+	if (unlikely(idle_leader)) {
+		/* PID-zero tasks skip ptrace_init_task(), unlike their constructors. */
+		RCU_INIT_POINTER(p->real_parent, idle_leader);
+		p->parent = idle_leader->parent;
+		p->parent_exec_id = idle_leader->self_exec_id;
+		p->exit_signal = args->exit_signal;
+		INIT_LIST_HEAD(&p->tasks);
+		INIT_LIST_HEAD(&p->ptrace_entry);
+		INIT_LIST_HEAD(&p->ptraced);
+	} else if (clone_flags & (CLONE_PARENT|CLONE_THREAD)) {
+		/* CLONE_PARENT re-uses the old parent. */
 		p->real_parent = current->real_parent;
 		p->parent_exec_id = current->parent_exec_id;
 		if (clone_flags & CLONE_THREAD)
@@ -2661,6 +2682,12 @@ fork_out:
 	return ERR_PTR(retval);
 }
 
+struct task_struct *copy_process(struct pid *pid, int trace, int node,
+				struct kernel_clone_args *args)
+{
+	return copy_process_internal(pid, trace, node, args, NULL);
+}
+
 static inline void init_idle_pids(struct task_struct *idle)
 {
 	enum pid_type type;
@@ -2677,7 +2704,45 @@ static int idle_dummy(void *dummy)
 	return 0;
 }
 
-struct task_struct * __init fork_idle(int cpu)
+#if defined(CONFIG_GENERIC_SMP_IDLE_THREAD) && defined(HAVE_CPUHP_BOOT_PREFETCH)
+static void __init boot_idle_check_fork(struct task_struct *p, struct task_struct *leader)
+{
+	struct task_struct *tsk = current;
+	bool valid;
+
+	valid = !task_pid_nr(p) && p->group_leader == p && p->exit_signal == 0 &&
+		rcu_access_pointer(p->real_parent) == leader && p->parent == leader->parent &&
+		p->parent_exec_id == leader->self_exec_id && !p->ptrace && !p->ptracer_cred &&
+		p->fs == &init_fs && p->real_fs == &init_fs && !p->mm && !p->active_mm &&
+		p->sighand != leader->sighand && p->signal != leader->signal &&
+		(!leader->files || p->files != leader->files) && p->nsproxy == leader->nsproxy &&
+		p->cred == p->real_cred && p->cred != leader->cred &&
+		p->worker_private && p->worker_private != tsk->worker_private &&
+		p->__state == TASK_NEW && !p->on_rq && !p->on_cpu &&
+		p->policy == leader->policy && p->prio == leader->normal_prio &&
+		p->static_prio == leader->static_prio && p->normal_prio == leader->normal_prio &&
+		p->sched_class == leader->sched_class && p->cpus_ptr == &p->cpus_mask &&
+		cpumask_equal(p->cpus_ptr, leader->cpus_ptr) &&
+		(p->flags & PF_KTHREAD) && !(p->flags & PF_NO_SETAFFINITY);
+#ifdef CONFIG_NUMA
+	valid = valid && mpol_equal(p->mempolicy, leader->mempolicy) &&
+		(!p->mempolicy || p->mempolicy != leader->mempolicy);
+#endif
+#ifdef CONFIG_CGROUPS
+	rcu_read_lock();
+	valid = valid && task_css_set(p) == &init_css_set;
+	rcu_read_unlock();
+#endif
+#ifdef CONFIG_SECURITY
+	valid = valid && (!leader->security || p->security != leader->security);
+#endif
+	/* PID-zero tasks have no generic exit path, and cannot be repaired here. */
+	if (unlikely(!valid))
+		panic("CPUHP idle helpers: invalid inherited PID-zero task context");
+}
+#endif
+
+static struct task_struct * __init fork_idle_from(int cpu, struct task_struct *leader)
 {
 	struct task_struct *task;
 	struct kernel_clone_args args = {
@@ -2688,14 +2753,53 @@ struct task_struct * __init fork_idle(int cpu)
 		.idle		= 1,
 	};
 
-	task = copy_process(&init_struct_pid, 0, cpu_to_node(cpu), &args);
+	task = copy_process_internal(&init_struct_pid, 0, cpu_to_node(cpu), &args, leader);
 	if (!IS_ERR(task)) {
+#if defined(CONFIG_GENERIC_SMP_IDLE_THREAD) && defined(HAVE_CPUHP_BOOT_PREFETCH)
+		if (leader)
+			boot_idle_check_fork(task, leader);
+#endif
 		init_idle_pids(task);
 		init_idle(task, cpu);
 	}
 
 	return task;
 }
+
+struct task_struct * __init fork_idle(int cpu)
+{
+	return fork_idle_from(cpu, NULL);
+}
+
+#if defined(CONFIG_GENERIC_SMP_IDLE_THREAD) && defined(HAVE_CPUHP_BOOT_PREFETCH)
+/* A real pre-exec PID1 thread, not a kthreadd child or a borrowed context. */
+struct task_struct * __init boot_idle_fork_thread(struct task_struct *leader,
+						 int (*fn)(void *), void *arg)
+{
+	struct kernel_clone_args args = {
+		.flags	= CLONE_THREAD | CLONE_SIGHAND | CLONE_FS | CLONE_FILES |
+			  CLONE_VM | CLONE_UNTRACED,
+		.fn	= fn,
+		.fn_arg	= arg,
+	};
+
+	if (WARN_ON_ONCE(!is_global_init(leader) || current->group_leader != leader ||
+			 current->signal != leader->signal || current->sighand != leader->sighand ||
+			 current->mm || (current->flags & PF_KTHREAD)))
+		return ERR_PTR(-EINVAL);
+	return copy_process(NULL, 0, NUMA_NO_NODE, &args);
+}
+
+struct task_struct * __init fork_idle_helper(int cpu, struct task_struct *leader)
+{
+	if (WARN_ON_ONCE(current == leader || current->group_leader != leader ||
+			 !is_global_init(leader) || current->signal != leader->signal ||
+			 current->sighand != leader->sighand || current->mm ||
+			 current->cpus_ptr != &current->cpus_mask))
+		return ERR_PTR(-EINVAL);
+	return fork_idle_from(cpu, leader);
+}
+#endif
 
 /*
  * This is like kernel_clone(), but shaved down and tailored to just
