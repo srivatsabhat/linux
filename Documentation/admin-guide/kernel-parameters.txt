@@ -1081,6 +1081,25 @@ Kernel parameters
 			drain. Ineligible callbacks retain boot-CPU ownership.
 			Does not change ordinary runtime hotplug. Default: off.
 
+	cpuhp.early_prepare=	[X86-64,EARLY] With admitted elastic owner boot,
+			cpuhp.owner_fast_setup=1 and admitted cpuhp.idle_helpers,
+			let a fully online CPU run PREPARE and bind the parked
+			hotplug thread as soon as the target's typed bundle is ready.
+			Includes selected primaries and SMT siblings. The first SMT
+			seed uses the existing path. Other formal PREPARE walks
+			start only after the SMT writer gap. A separate job resets
+			the idle task and sends the kick after idle readiness and
+			the target's own primary (if any) is fully online. A target
+			that never kicks is unwound before releasing the writer.
+			No effect on ordinary runtime hotplug. Default: off.
+
+	cpuhp.early_drop_test=	[X86-64,EARLY] With CONFIG_PROVE_LOCKING and
+			cpuhp.early_prepare=1, stop this selected non-seed CPU
+			after parked bind but before AP synchronization and native
+			setup. The target and any sibling waiting for it remain
+			offline for a later ordinary hotplug attempt.
+			Format: <cpu number>. Default: disabled.
+
 	cpuhp.idle_helpers=	[X86-64,EARLY] With the elastic boot creator policy,
 			let fully online CPUs request idle-task construction on
 			their own CPUs. One pre-exec PID1 thread seeds demand-

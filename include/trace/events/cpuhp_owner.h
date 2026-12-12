@@ -30,6 +30,7 @@ enum cpuhp_owner_edge {
 	CPUHP_OWNER_EXIT,
 	CPUHP_OWNER_UNDO,
 	CPUHP_OWNER_DRAIN,
+	CPUHP_OWNER_CANCEL,
 };
 
 enum cpuhp_owner_reason {
@@ -47,6 +48,7 @@ enum cpuhp_owner_reason {
 	CPUHP_OWNER_BIND_FAILED,
 	CPUHP_OWNER_ARCH_FAILED,
 	CPUHP_OWNER_AP_FAILED,
+	CPUHP_OWNER_EARLY_DROP,
 };
 
 enum cpuhp_kthread_ahead_edge {
@@ -66,6 +68,8 @@ enum cpuhp_wave_edge {
 	CPUHP_WAVE_CLAIM,
 	CPUHP_WAVE_KICK,
 	CPUHP_WAVE_FULL,
+	CPUHP_WAVE_PREPARE_BEGIN,
+	CPUHP_WAVE_BIND_END,
 };
 #endif
 
@@ -75,8 +79,8 @@ enum cpuhp_wave_edge {
 #include <linux/tracepoint.h>
 
 /*
- * Version 1: seq is actor-local; depth and ready are exact at ELIGIBLE/CLAIM.
- * ready is sampled elsewhere, or UINT_MAX if tracing was off at admission.
+ * Version 1: seq is actor-local; depth is exact at ELIGIBLE/CLAIM.
+ * ready counts ELIGIBLE minus CLAIM/CANCEL, or is UINT_MAX if disabled.
  */
 TRACE_EVENT(cpuhp_owner,
 	TP_PROTO(unsigned int epoch, unsigned int actor, unsigned int owner,

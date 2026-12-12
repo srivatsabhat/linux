@@ -743,11 +743,11 @@ static void onekick_terminal(unsigned int cpu, struct cpuhp_cpu_state *st)
 	WRITE_ONCE(st->cohort, false);
 	WRITE_ONCE(st->onekick, false);
 	raw_cpu_write(x86_pub_target, NULL);
-	if (!ret) {
+	if (!ret && !run->owner) {
 		/* Release the completed state before this AP can be selected as a helper. */
 		smp_mb__before_atomic();
 		cpumask_set_cpu(cpu, &run->full);
-		if (!run->owner && child < nr_cpu_ids) {
+		if (child < nr_cpu_ids) {
 			/* Publish the completed primary before exposing its SMT sibling. */
 			smp_mb__before_atomic();
 			cpumask_set_cpu(child, &run->eligible);
@@ -2575,6 +2575,16 @@ enum boot_ready_policy {
 	BOOT_READY_LOCAL, BOOT_READY_HELP, BOOT_READY_ROLL, BOOT_READY_STAGE, BOOT_READY_PREP,
 };
 static enum boot_ready_policy boot_ready_policy __initdata;
+static bool early_prepare_requested __initdata;
+static bool early_prepare_declined __initdata;
+
+static void __init owner_early_decline(const char *why)
+{
+	if (early_prepare_requested && !early_prepare_declined) {
+		pr_info("CPUHP early prepare: version=1 admitted=0; %s\n", why);
+		early_prepare_declined = true;
+	}
+}
 
 struct boot_prep_assets *cpuhp_boot_assets(unsigned int cpu)
 {
@@ -2654,6 +2664,7 @@ bool cpuhp_elastic_active(void)
 
 static bool __init onekick_decline(const char *why)
 {
+	owner_early_decline(why);
 	if (kthread_ahead_requested)
 		pr_info("CPUHP kthread ahead declined: %s\n", why);
 	if (owner_launch_requested)
@@ -2680,6 +2691,12 @@ static int __init parse_owner_fast_setup(char *arg)
 	return arg ? kstrtobool(arg, &owner_fast_setup) : -EINVAL;
 }
 early_param("cpuhp.owner_fast_setup", parse_owner_fast_setup);
+
+static int __init parse_early_prepare(char *arg)
+{
+	return arg ? kstrtobool(arg, &early_prepare_requested) : -EINVAL;
+}
+early_param("cpuhp.early_prepare", parse_early_prepare);
 
 static bool __init elastic_direct_setup(void)
 {
@@ -2755,6 +2772,13 @@ early_param("cpuhp.kthprio", parse_kthprio);
 #ifdef CONFIG_PROVE_LOCKING
 static unsigned int one_fail_cpu __initdata = UINT_MAX;
 static unsigned int prep_fail_cpu __initdata = UINT_MAX;
+static unsigned int early_drop_cpu __initdata = UINT_MAX;
+
+static int __init parse_early_drop(char *arg)
+{
+	return arg ? kstrtouint(arg, 0, &early_drop_cpu) : -EINVAL;
+}
+early_param("cpuhp.early_drop_test", parse_early_drop);
 
 static int __init parse_prep_fail(char *arg)
 {
@@ -2813,7 +2837,7 @@ struct boot_stage {
 	unsigned int nr_rings, cpu, owner, helper_group, useful_seq;
 	unsigned int *terminal;
 	bool queued, useful, before_terminal, misplaced, prep_undo;
-	bool roles_ready;
+	bool roles_ready, early, prep_started;
 };
 
 struct boot_stage_stats {
@@ -2855,18 +2879,27 @@ struct boot_owner_shard {
 	raw_spinlock_t lock;
 	struct list_head ready;
 	struct list_head prepare;
+	struct list_head formal;
 	struct list_head idle_jobs;
 	unsigned int depth;
 } ____cacheline_aligned_in_smp;
+
+enum boot_owner_prepare_state {
+	OWNER_PREP_NONE, OWNER_PREP_QUEUED, OWNER_PREP_ACTIVE,
+	OWNER_PREP_BOUND, OWNER_PREP_FAILED,
+};
 
 struct boot_owner_target {
 	struct list_head ready;
 	struct list_head prep;
 	struct list_head idle_job;
 	unsigned int cpu, shard, parent, owner, failure;
-	int idle_error;
+	int idle_error, result;
+	enum boot_owner_prepare_state prepare; /* target shard lock until drain */
 	bool eligible, claimed, full, pre_failed, ap_failed, undone;
 	bool idle_ready, idle_queued, idle_last, listed, planned;
+	bool kicked, dropped, cancelled;
+	bool prep_before_parent, bind_before_parent, prep_before_idle, bind_before_idle;
 };
 
 enum boot_ahead_state {
@@ -2892,7 +2925,7 @@ struct boot_owner_worker {
 	atomic_t enrolled;
 	unsigned int cpu, seq;
 	unsigned int entered, exited, claims, stages, prepares, prepared, prep_failed;
-	unsigned int binds, armed, sent, returned, failed, own_core, local, stolen;
+	unsigned int binds, armed, sent, returned, own_core, local, stolen;
 	unsigned int prep_jobs, prep_local, prep_before_parent, prep_before_seed;
 } ____cacheline_aligned_in_smp;
 
@@ -2906,13 +2939,18 @@ struct boot_owner {
 	unsigned int nr_shards, epoch;
 	atomic_t trace_ready, ahead_used, ahead_empty;
 	bool arch, creators, diagnostic, supplying;
-	bool elastic, idle_helpers, permanent, preseed_only, preseed_closed;
-	unsigned int first_cpu;
+	bool elastic, idle_helpers, early_prepare, permanent, preseed_only, preseed_closed;
+	unsigned int seed_cpu, first_cpu;
 	unsigned int retained;
 	unsigned long catalogue_generation;
 	u64 first_kick, first_full;
-	atomic_t elastic_ready, elastic_prepare, elastic_idle;
+	atomic_t elastic_ready, elastic_prepare, elastic_formal, elastic_idle;
 };
+
+static bool owner_early_target(struct boot_owner *b, struct boot_owner_target *t)
+{
+	return b->early_prepare && t->cpu != b->seed_cpu;
+}
 
 static void owner_ahead_wake(struct boot_owner *b)
 {
@@ -2933,7 +2971,8 @@ static void owner_event(struct boot_owner *b, unsigned int target, unsigned int 
 	if (b->diagnostic) {
 		if (edge == CPUHP_OWNER_ELIGIBLE)
 			ready = atomic_inc_return(&b->trace_ready);
-		else if (edge == CPUHP_OWNER_CLAIM)
+		else if (edge == CPUHP_OWNER_CLAIM ||
+			 (edge == CPUHP_OWNER_CANCEL && b->targets[target].eligible))
 			ready = atomic_dec_return(&b->trace_ready);
 		else
 			ready = atomic_read(&b->trace_ready);
@@ -2957,6 +2996,23 @@ static void owner_target_event(struct boot_owner *b, unsigned int cpu,
 	owner_event(b, cpu, t->owner, role, edge, reason, t->shard, UINT_MAX, ret);
 }
 
+static void __init owner_failed(struct boot_owner *b, struct boot_owner_target *t,
+				unsigned int owner, unsigned int role, unsigned int reason,
+				int ret)
+{
+	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, t->cpu);
+
+	if (t->pre_failed)
+		panic("CPUHP owner: duplicate pre-kick failure for CPU%u", t->cpu);
+	WRITE_ONCE(st->cohort, false);
+	st->result = ret;
+	t->result = ret;
+	t->pre_failed = true;
+	t->failure = reason;
+	owner_event(b, t->cpu, owner, role, CPUHP_OWNER_FAILURE, reason,
+		    t->shard, UINT_MAX, ret);
+}
+
 static void owner_put(struct onekick_run *run)
 {
 	if (atomic_dec_and_test(&run->outstanding))
@@ -2969,6 +3025,7 @@ static bool owner_ready(struct boot_owner *b)
 
 	if (b->elastic)
 		return atomic_read(&b->elastic_ready) || atomic_read(&b->elastic_prepare) ||
+			(b->early_prepare && atomic_read(&b->elastic_formal)) ||
 			(b->idle_helpers && !b->preseed_only && atomic_read(&b->elastic_idle));
 	for (i = 0; i < b->nr_shards; i++) {
 		struct boot_owner_shard *s = &b->shards[i];
@@ -2984,21 +3041,66 @@ static bool owner_ready(struct boot_owner *b)
 	return false;
 }
 
-/* Private assets, idle task and SMT permission arrive independently. */
+/* The bundle (or early bind), idle task and SMT permission arrive independently. */
 static void __init elastic_make_launchable(struct boot_owner *b, struct boot_owner_target *t)
 {
 	struct boot_owner_shard *s = &b->shards[t->shard];
 	struct boot_ahead *a = &b->ahead[t->cpu];
 
 	lockdep_assert_held(&s->lock);
-	if (!t->eligible || !t->idle_ready || t->claimed || t->listed ||
-	    (a->state != AHEAD_READY && a->state != AHEAD_FAILED))
+	if (!t->eligible || !t->idle_ready || t->claimed || t->listed)
 		return;
+	if (owner_early_target(b, t)) {
+		if (t->prepare != OWNER_PREP_BOUND || t->idle_error)
+			return;
+	} else if (a->state != AHEAD_READY && a->state != AHEAD_FAILED) {
+		return;
+	}
 	t->listed = true;
 	list_add_tail(&t->ready, &s->ready);
 	s->depth++;
 	atomic_inc(&b->elastic_ready);
 	secondary_target_event(t->cpu, CPUHP_WAVE_RUNNABLE);
+}
+
+static void __init elastic_queue_formal(struct boot_owner *b, struct boot_owner_target *t,
+				       unsigned int role)
+{
+	struct boot_owner_shard *s = &b->shards[t->shard];
+	struct boot_ahead *a = &b->ahead[t->cpu];
+
+	lockdep_assert_held(&s->lock);
+	if (t->prepare != OWNER_PREP_NONE || !list_empty(&t->prep))
+		panic("CPUHP early prepare: duplicate work for CPU%u", t->cpu);
+	if (a->state == AHEAD_FAILED) {
+		t->prepare = OWNER_PREP_FAILED;
+		owner_failed(b, t, a->producer_cpu, role, CPUHP_OWNER_PREPARE_FAILED, a->error);
+		return;
+	}
+	if (a->state != AHEAD_READY)
+		panic("CPUHP early prepare: CPU%u lacks a complete bundle", t->cpu);
+	t->prepare = OWNER_PREP_QUEUED;
+	list_add_tail(&t->prep, &s->formal);
+	atomic_inc(&b->elastic_formal);
+}
+
+/* Order each measured formal edge against this target's idle and parent gates. */
+static void __init owner_early_mark(struct boot_owner *b, struct boot_owner_target *t,
+				   enum cpuhp_wave_edge edge)
+{
+	bool before_idle = !t->idle_ready || t->idle_error;
+	bool before_parent = t->parent < nr_cpu_ids &&
+		!cpumask_test_cpu(t->parent, &b->run->full);
+
+	lockdep_assert_held(&b->shards[t->shard].lock);
+	if (edge == CPUHP_WAVE_PREPARE_BEGIN) {
+		t->prep_before_idle = before_idle;
+		t->prep_before_parent = before_parent;
+	} else {
+		t->bind_before_idle = before_idle;
+		t->bind_before_parent = before_parent;
+	}
+	secondary_target_event(t->cpu, edge);
 }
 
 static void __init elastic_idle_complete(struct boot_owner *b, unsigned int cpu, int ret)
@@ -3009,7 +3111,8 @@ static void __init elastic_idle_complete(struct boot_owner *b, unsigned int cpu,
 
 	raw_spin_lock_irqsave(&s->lock, flags);
 	if (b->idle_helpers && !ret)
-		t->idle_last = t->eligible && b->ahead[cpu].state == AHEAD_READY;
+		t->idle_last = t->eligible && (owner_early_target(b, t) ?
+			t->prepare == OWNER_PREP_BOUND : b->ahead[cpu].state == AHEAD_READY);
 	t->idle_error = ret;
 	t->idle_ready = true;
 	if (!ret)
@@ -3077,6 +3180,27 @@ static void owner_recruit(struct boot_owner *b, unsigned int cpu)
 		panic("CPUHP owner: duplicate worker on CPU%u", cpu);
 }
 
+static void __ref owner_publish_full(struct onekick_run *run, unsigned int cpu)
+{
+	struct boot_owner *b = run->owner;
+	unsigned int child = b->ctx->pub[cpu].child;
+	struct boot_owner_shard *s = NULL;
+	unsigned long flags;
+
+	/* Serialize the parent's FULL edge with its sibling's measured edges. */
+	if (b->early_prepare && child < nr_cpu_ids) {
+		s = &b->shards[b->targets[child].shard];
+		raw_spin_lock_irqsave(&s->lock, flags);
+	}
+	/* Publish the finished callback state before another actor uses FULL. */
+	smp_mb__before_atomic();
+	cpumask_set_cpu(cpu, &run->full);
+	if (b->early_prepare)
+		secondary_target_event(cpu, CPUHP_WAVE_FULL);
+	if (s)
+		raw_spin_unlock_irqrestore(&s->lock, flags);
+}
+
 /* Only a live boot episode can reach this from the permanent CPUHP thread. */
 static void __ref owner_terminal(struct onekick_run *run, unsigned int cpu, int ret)
 {
@@ -3092,10 +3216,11 @@ static void __ref owner_terminal(struct onekick_run *run, unsigned int cpu, int 
 				   CPUHP_OWNER_AP_FAILED, ret);
 		return;
 	}
+	owner_publish_full(run, cpu);
 	t->full = true;
 	if (b->elastic && READ_ONCE(b->first_cpu) == cpu)
 		WRITE_ONCE(b->first_full, smp_boot_stamp());
-	if (b->elastic)
+	if (b->elastic && !b->early_prepare)
 		secondary_target_event(cpu, CPUHP_WAVE_FULL);
 	owner_target_event(b, cpu, CPUHP_OWNER_AP, CPUHP_OWNER_FULL, CPUHP_OWNER_NONE, 0);
 	boot_kthread_creator_online(cpu);
@@ -3119,9 +3244,10 @@ static void __init owner_prepare_mark(struct boot_stage *s, bool enter, int ret)
 		w->prep_failed++;
 	else
 		w->prepared++;
-	owner_target_event(s->owned, s->cpu, CPUHP_OWNER_WORKER,
-			   enter ? CPUHP_OWNER_PREPARE : CPUHP_OWNER_PREPARED,
-			   ret ? CPUHP_OWNER_PREPARE_FAILED : CPUHP_OWNER_NONE, ret);
+	owner_event(s->owned, s->cpu, s->owner, CPUHP_OWNER_WORKER,
+		    enter ? CPUHP_OWNER_PREPARE : CPUHP_OWNER_PREPARED,
+		    ret ? CPUHP_OWNER_PREPARE_FAILED : CPUHP_OWNER_NONE,
+		    s->owned->targets[s->cpu].shard, UINT_MAX, ret);
 }
 
 static void owner_ahead_event(unsigned int cpu, unsigned int edge, struct boot_ahead *a)
@@ -3159,8 +3285,12 @@ static void __init owner_build_bundle(struct boot_owner *b, struct boot_owner_ta
 	}
 	if (b->idle_helpers && !list_empty(&t->idle_job))
 		list_move(&t->idle_job, &b->shards[t->shard].idle_jobs);
-	if (b->elastic)
+	if (owner_early_target(b, t)) {
+		if (!b->preseed_only)
+			elastic_queue_formal(b, t, CPUHP_OWNER_WORKER);
+	} else if (b->elastic) {
 		elastic_make_launchable(b, t);
+	}
 	raw_spin_unlock_irqrestore(&b->shards[t->shard].lock, flags);
 	complete(&a->done);
 }
@@ -3219,6 +3349,8 @@ static int __init owner_ahead_get(struct boot_stage *s)
 
 again:
 	raw_spin_lock_irqsave(&b->shards[t->shard].lock, flags);
+	if (s->early && a->state != AHEAD_READY)
+		panic("CPUHP early prepare: CPU%u lost its ready bundle", s->cpu);
 	if (a->state == AHEAD_BUILDING) {
 		if (a->waited)
 			panic("CPUHP kthread ahead: repeated CPU%u role wait", s->cpu);
@@ -3545,15 +3677,26 @@ static void __init ctrlprep_mark(struct boot_stage *s, enum ctrlprep_edge edge, 
 	raw_spin_unlock_irqrestore(&p->lock, flags);
 }
 
+static struct task_struct *cpuhp_reset_idle_stack(unsigned int cpu)
+{
+	struct task_struct *idle = idle_thread_get(cpu);
+
+	if (!IS_ERR(idle)) {
+		scs_task_reset(idle);
+		kasan_unpoison_task_stack(idle);
+	}
+	return idle;
+}
+
 /* The boot CPU holds the writer. This helper exclusively owns one offline target. */
 static void __init ctrlprep_target(struct boot_stage *s)
 {
 	unsigned int cpu = s->cpu;
 	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
 	enum cpuhp_state goal = CPUHP_BP_KICK_AP - 1;
-	struct task_struct *idle = idle_thread_get(cpu);
 	int ret;
 
+	s->prep_started = true;
 	if (s->owned)
 		owner_prepare_mark(s, true, 0);
 	else
@@ -3562,12 +3705,11 @@ static void __init ctrlprep_target(struct boot_stage *s)
 		ret = -EINVAL;
 		goto done;
 	}
-	if (IS_ERR(idle)) {
-		ret = PTR_ERR(idle);
-		goto done;
+	if (!s->early) {
+		ret = PTR_ERR_OR_ZERO(cpuhp_reset_idle_stack(cpu));
+		if (ret)
+			goto done;
 	}
-	scs_task_reset(idle);
-	kasan_unpoison_task_stack(idle);
 	WRITE_ONCE(st->boot_assets, &s->assets);
 	WRITE_ONCE(st->cohort, true);
 	WRITE_ONCE(st->ctrlprep, true);
@@ -3576,6 +3718,12 @@ static void __init ctrlprep_target(struct boot_stage *s)
 	if (cpu == prep_fail_cpu)
 		st->fail = CPUHP_TIMERS_PREPARE;
 #endif
+	if (s->early) {
+		struct boot_owner_target *t = &s->owned->targets[cpu];
+
+		scoped_guard(raw_spinlock_irqsave, &s->owned->shards[t->shard].lock)
+			owner_early_mark(s->owned, t, CPUHP_WAVE_PREPARE_BEGIN);
+	}
 	ret = cpuhp_invoke_callback_range(true, cpu, st, goal);
 	if (ret) {
 		cpuhp_reset_state(cpu, st, CPUHP_OFFLINE);
@@ -4985,6 +5133,7 @@ owner_take(struct boot_owner_worker *w, unsigned int shard, unsigned int preferr
 	}
 	if (t) {
 		list_del_init(&t->ready);
+		t->listed = false;
 		t->eligible = false;
 		t->claimed = true;
 		t->owner = w->cpu;
@@ -4992,7 +5141,8 @@ owner_take(struct boot_owner_worker *w, unsigned int shard, unsigned int preferr
 			struct boot_ahead *a = &b->ahead[t->cpu];
 
 			/* The same lock publishes complete READY and commits CLAIM. */
-			a->before_claim = a->state == AHEAD_READY;
+			if (a->state != AHEAD_ADOPTED)
+				a->before_claim = a->state == AHEAD_READY;
 			if (a->state == AHEAD_EMPTY) {
 				atomic_dec(&b->ahead_empty);
 				a->state = AHEAD_DEMAND;
@@ -5047,64 +5197,89 @@ static struct boot_owner_target *__init owner_claim(struct boot_owner_worker *w)
 	return NULL;
 }
 
-static void __init owner_launch(struct boot_owner_worker *w,
-				struct boot_owner_target *t)
+static void __init owner_stage_init(struct boot_owner_worker *w, struct boot_owner_target *t,
+				    bool early)
 {
 	struct boot_owner *b = w->boot;
-	struct boot_ready *ctx = b->ctx;
-	struct onekick_run *run = b->run;
-	unsigned int cpu = t->cpu, reason = CPUHP_OWNER_IDLE_FAILED;
-	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
-	struct boot_stage *s = &ctx->stages[cpu];
-	struct boot_send *tx = &ctx->tx[cpu];
-	struct x86_pub_target *p = &ctx->pub[cpu];
-	int ret;
+	struct boot_stage *s = &b->ctx->stages[t->cpu];
 
-	boot_stage_init(ctx, s, cpu, w->cpu);
-	s->ctrl = run->prep;
+	boot_stage_init(b->ctx, s, t->cpu, w->cpu);
+	s->ctrl = b->run->prep;
 	s->owned = b;
+	s->early = early;
 	s->assets.tag_kthreads = boot_kthread_creators_requested() || trace_cpuhp_kthread_enabled();
 	s->assets.audit_kthread_handoff = !!b->ahead;
-	if (t->parent < nr_cpu_ids &&
-	    (!cpumask_test_cpu(t->parent, &run->full) ||
-	     !cpu_online(t->parent) || !cpu_active(t->parent) ||
-	     per_cpu(cpuhp_state, t->parent).state != CPUHP_ONLINE))
-		panic("CPUHP owner: CPU%u claimed before primary CPU%u FULL", cpu, t->parent);
-	ret = t->idle_error ?: boot_owner_idle_prepare(cpu);
-	if (ret)
-		goto failed;
-	owner_target_event(b, cpu, CPUHP_OWNER_WORKER, CPUHP_OWNER_STAGE, CPUHP_OWNER_NONE, 0);
+}
+
+static int __init owner_stage(struct boot_owner_worker *w, struct boot_owner_target *t)
+{
+	struct boot_owner *b = w->boot;
+	struct boot_stage *s = &b->ctx->stages[t->cpu];
+
+	owner_event(b, t->cpu, w->cpu, CPUHP_OWNER_WORKER, CPUHP_OWNER_STAGE,
+		    CPUHP_OWNER_NONE, t->shard, UINT_MAX, 0);
 	boot_stage_work(&s->work);
 	w->stages++;
-	owner_target_event(b, cpu, CPUHP_OWNER_WORKER, CPUHP_OWNER_STAGED,
-			   CPUHP_OWNER_NONE, s->prep_ret);
-	ret = s->prep_ret;
+	owner_event(b, t->cpu, w->cpu, CPUHP_OWNER_WORKER, CPUHP_OWNER_STAGED,
+		    CPUHP_OWNER_NONE, t->shard, UINT_MAX, s->prep_ret);
 	boot_stage_discard(s);
-	reason = CPUHP_OWNER_PREPARE_FAILED;
-	if (ret)
-		goto failed;
-	reason = CPUHP_OWNER_RESOURCE_FAILED;
-	if (!st->thread || (run->hv && (!p->hv_input || !p->hv_assist))) {
+	return s->prep_ret;
+}
+
+static bool owner_has_resources(struct boot_owner *b, unsigned int cpu)
+{
+	struct x86_pub_target *p = &b->ctx->pub[cpu];
+
+	return per_cpu(cpuhp_state, cpu).thread &&
+		(!b->run->hv || (p->hv_input && p->hv_assist));
+}
+
+static void __init owner_prepare_early(struct boot_owner_worker *w,
+				       struct boot_owner_target *t)
+{
+	struct boot_owner *b = w->boot;
+	struct boot_owner_shard *s = &b->shards[t->shard];
+	unsigned int cpu = t->cpu, reason = CPUHP_OWNER_PREPARE_FAILED;
+	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+	unsigned long flags;
+	int ret;
+
+	owner_stage_init(w, t, true);
+	ret = owner_stage(w, t);
+	if (!ret && !owner_has_resources(b, cpu)) {
 		ret = -ENOMEM;
-		goto undo;
+		reason = CPUHP_OWNER_RESOURCE_FAILED;
 	}
-	if (!cpuhp_can_boot_ap(cpu)) {
-		ret = -EBUSY;
-		goto undo;
-	}
-	reason = CPUHP_OWNER_BIND_FAILED;
-	if (!kthread_boot_bind_parked(st->thread, cpu)) {
+	if (!ret && !kthread_boot_bind_parked(st->thread, cpu)) {
 		ret = -EINVAL;
-		goto undo;
+		reason = CPUHP_OWNER_BIND_FAILED;
 	}
-	w->binds++;
-	/* The target idle task acquires this before unpark, without a BP grant. */
-	smp_store_release(&p->thread_ready, true);
-	owner_target_event(b, cpu, CPUHP_OWNER_WORKER, CPUHP_OWNER_BIND, CPUHP_OWNER_NONE, 0);
-	reason = CPUHP_OWNER_ARCH_FAILED;
-	ret = x86_boot_owner_prepare(cpu, idle_thread_get(cpu), &tx->kick);
-	if (ret)
-		goto undo;
+	raw_spin_lock_irqsave(&s->lock, flags);
+	if (t->prepare != OWNER_PREP_ACTIVE)
+		panic("CPUHP early prepare: CPU%u lost its preparer", cpu);
+	if (ret) {
+		t->prepare = OWNER_PREP_FAILED;
+		owner_failed(b, t, w->cpu, CPUHP_OWNER_WORKER, reason, ret);
+	} else {
+		owner_early_mark(b, t, CPUHP_WAVE_BIND_END);
+		w->binds++;
+		owner_event(b, cpu, w->cpu, CPUHP_OWNER_WORKER, CPUHP_OWNER_BIND,
+			    CPUHP_OWNER_NONE, t->shard, UINT_MAX, 0);
+		t->prepare = OWNER_PREP_BOUND;
+		elastic_make_launchable(b, t);
+	}
+	raw_spin_unlock_irqrestore(&s->lock, flags);
+}
+
+static void __init owner_kick(struct boot_owner_worker *w, struct boot_owner_target *t)
+{
+	struct boot_owner *b = w->boot;
+	struct onekick_run *run = b->run;
+	unsigned int cpu = t->cpu;
+	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+	struct x86_pub_target *p = &b->ctx->pub[cpu];
+	struct boot_send *tx = &b->ctx->tx[cpu];
+	int ret;
 
 	cpuhp_set_state(cpu, st, CPUHP_ONLINE);
 	st->state = CPUHP_BRINGUP_CPU;
@@ -5128,6 +5303,8 @@ static void __init owner_launch(struct boot_owner_worker *w,
 	w->armed++;
 	owner_target_event(b, cpu, CPUHP_OWNER_WORKER, CPUHP_OWNER_ARM, CPUHP_OWNER_NONE, 0);
 	w->sent++;
+	if (b->early_prepare)
+		t->kicked = true;
 	if (b->elastic && READ_ONCE(b->first_cpu) == nr_cpu_ids &&
 	    cmpxchg(&b->first_cpu, nr_cpu_ids, cpu) == nr_cpu_ids) {
 		WRITE_ONCE(b->first_kick, smp_boot_stamp() ?: 1);
@@ -5145,18 +5322,122 @@ static void __init owner_launch(struct boot_owner_worker *w,
 		panic("CPUHP owner: CPU%u unconfirmed native send (%d); not retrying", cpu, ret);
 	onekick_retire_transport(p);
 	owner_put(run);
+}
+
+static void __init owner_check_parent(struct boot_owner *b, struct boot_owner_target *t)
+{
+	if (t->parent < nr_cpu_ids &&
+	    (!cpumask_test_cpu(t->parent, &b->run->full) ||
+	     !cpu_online(t->parent) || !cpu_active(t->parent) ||
+	     per_cpu(cpuhp_state, t->parent).state != CPUHP_ONLINE))
+		panic("CPUHP owner: CPU%u claimed before primary CPU%u FULL", t->cpu, t->parent);
+}
+
+/* Consume a successful early bind. This job never stages or walks PREPARE. */
+static void __init owner_launch_early(struct boot_owner_worker *w, struct boot_owner_target *t)
+{
+	struct boot_owner *b = w->boot;
+	struct boot_ready *ctx = b->ctx;
+	unsigned int cpu = t->cpu, reason = CPUHP_OWNER_IDLE_FAILED;
+	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+	struct x86_pub_target *p = &ctx->pub[cpu];
+	struct task_struct *idle, *prev_current;
+	int ret;
+
+	owner_check_parent(b, t);
+	if (t->prepare != OWNER_PREP_BOUND || !t->idle_ready || t->idle_error ||
+	    st->state != CPUHP_BP_KICK_AP - 1)
+		panic("CPUHP early prepare: CPU%u claimed before bind/idle", cpu);
+#ifdef CONFIG_PROVE_LOCKING
+	if (cpu == early_drop_cpu) {
+		t->dropped = true;
+		ret = -EAGAIN;
+		reason = CPUHP_OWNER_EARLY_DROP;
+		goto failed;
+	}
+#endif
+	ret = boot_owner_idle_prepare(cpu);
+	if (ret)
+		goto failed;
+	idle = cpuhp_reset_idle_stack(cpu);
+	if (IS_ERR(idle)) {
+		ret = PTR_ERR(idle);
+		goto failed;
+	}
+	reason = CPUHP_OWNER_RESOURCE_FAILED;
+	if (atomic_read(&st->ap_sync_state) != SYNC_STATE_DEAD)
+		panic("CPUHP early prepare: CPU%u is not fresh before kick", cpu);
+	if (!cpuhp_can_boot_ap(cpu)) {
+		ret = -EBUSY;
+		goto failed;
+	}
+	reason = CPUHP_OWNER_ARCH_FAILED;
+	prev_current = per_cpu(current_task, cpu);
+	ret = x86_boot_owner_prepare(cpu, idle, &ctx->tx[cpu].kick);
+	if (ret) {
+		/* Unpublished native setup failed; no AP can have observed it. */
+		per_cpu(current_task, cpu) = prev_current;
+		atomic_set(&st->ap_sync_state, SYNC_STATE_DEAD);
+		goto failed;
+	}
+	/* Pairs with the target idle task's acquire in cpuhp_online_idle(). */
+	smp_store_release(&p->thread_ready, true);
+	owner_kick(w, t);
+	return;
+
+failed:
+	owner_failed(b, t, w->cpu, CPUHP_OWNER_WORKER, reason, ret);
+}
+
+static void __init owner_launch(struct boot_owner_worker *w, struct boot_owner_target *t)
+{
+	struct boot_owner *b = w->boot;
+	struct boot_ready *ctx = b->ctx;
+	unsigned int cpu = t->cpu, reason = CPUHP_OWNER_IDLE_FAILED;
+	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+	struct boot_stage *s = &ctx->stages[cpu];
+	struct x86_pub_target *p = &ctx->pub[cpu];
+	int ret;
+
+	owner_stage_init(w, t, false);
+	owner_check_parent(b, t);
+	ret = t->idle_error ?: boot_owner_idle_prepare(cpu);
+	if (ret)
+		goto failed;
+	reason = CPUHP_OWNER_PREPARE_FAILED;
+	ret = owner_stage(w, t);
+	if (ret)
+		goto failed;
+	reason = CPUHP_OWNER_RESOURCE_FAILED;
+	if (!owner_has_resources(b, cpu)) {
+		ret = -ENOMEM;
+		goto undo;
+	}
+	if (!cpuhp_can_boot_ap(cpu)) {
+		ret = -EBUSY;
+		goto undo;
+	}
+	reason = CPUHP_OWNER_BIND_FAILED;
+	if (!kthread_boot_bind_parked(st->thread, cpu)) {
+		ret = -EINVAL;
+		goto undo;
+	}
+	w->binds++;
+	/* The target idle task acquires this before unpark, without a BP grant. */
+	smp_store_release(&p->thread_ready, true);
+	owner_target_event(b, cpu, CPUHP_OWNER_WORKER, CPUHP_OWNER_BIND, CPUHP_OWNER_NONE, 0);
+	reason = CPUHP_OWNER_ARCH_FAILED;
+	ret = x86_boot_owner_prepare(cpu, idle_thread_get(cpu), &ctx->tx[cpu].kick);
+	if (ret)
+		goto undo;
+	owner_kick(w, t);
 	return;
 
 undo:
 	cpuhp_set_state(cpu, st, CPUHP_OFFLINE);
 	s->prep_undo = true;
 failed:
-	WRITE_ONCE(st->cohort, false);
-	st->result = ret;
-	t->pre_failed = true;
-	t->failure = reason;
-	w->failed++;
-	owner_target_event(b, cpu, CPUHP_OWNER_WORKER, CPUHP_OWNER_FAILURE, reason, ret);
+	owner_failed(b, t, w->cpu, CPUHP_OWNER_WORKER, reason, ret);
 }
 
 static void __init owner_work(struct work_struct *work)
@@ -5210,6 +5491,35 @@ elastic_prep_take(struct boot_owner *b, unsigned int id)
 	return t;
 }
 
+static bool __init elastic_do_formal(struct boot_owner_worker *w, unsigned int local)
+{
+	struct boot_owner *b = w->boot;
+	struct boot_owner_target *t;
+	unsigned int i;
+
+	if (!atomic_read(&b->elastic_formal))
+		return false;
+	for (i = 0; i < b->nr_shards; i++) {
+		struct boot_owner_shard *s = &b->shards[(local + i) % b->nr_shards];
+
+		scoped_guard(raw_spinlock_irqsave, &s->lock) {
+			t = list_first_entry_or_null(&s->formal, struct boot_owner_target, prep);
+			if (t) {
+				if (t->prepare != OWNER_PREP_QUEUED)
+					panic("CPUHP early prepare: invalid queued CPU%u", t->cpu);
+				list_del_init(&t->prep);
+				t->prepare = OWNER_PREP_ACTIVE;
+				atomic_dec(&b->elastic_formal);
+			}
+		}
+		if (!t)
+			continue;
+		owner_prepare_early(w, t);
+		return true;
+	}
+	return false;
+}
+
 static struct boot_owner_target *__init
 elastic_idle_take(struct boot_owner *b, unsigned int id, bool prep_pending)
 {
@@ -5233,6 +5543,8 @@ static void __ref elastic_dispatch(struct boot_owner *b, unsigned int cpu)
 {
 	struct boot_owner_worker *w = &b->workers[cpu];
 	unsigned int local = cpu_to_node(cpu), i;
+	bool early = b->early_prepare && !b->preseed_only;
+	bool prefer_idle = false;
 
 	if (current != per_cpu(cpuhp_state, cpu).thread || cpu != raw_smp_processor_id() ||
 	    !cpumask_test_cpu(cpu, &b->run->full) || !cpu_active(cpu))
@@ -5249,7 +5561,10 @@ static void __ref elastic_dispatch(struct boot_owner *b, unsigned int cpu)
 					       nr_cpu_ids, AHEAD_READY);
 		}
 		if (t) {
-			owner_launch(w, t);
+			if (owner_early_target(b, t))
+				owner_launch_early(w, t);
+			else
+				owner_launch(w, t);
 			if (b->preseed_only && !READ_ONCE(b->first_kick))
 				WRITE_ONCE(b->preseed_closed, true);
 			cond_resched();
@@ -5257,6 +5572,12 @@ static void __ref elastic_dispatch(struct boot_owner *b, unsigned int cpu)
 		}
 		if (b->preseed_only && READ_ONCE(b->preseed_closed))
 			break;
+		/* Alternate formal and idle progress when both are ready. */
+		if (early && !prefer_idle && elastic_do_formal(w, local)) {
+			prefer_idle = true;
+			cond_resched();
+			continue;
+		}
 		/* Non-seed idle jobs belong to the wave that can actually launch them. */
 		if (b->idle_helpers && !b->preseed_only &&
 		    atomic_read(&b->elastic_idle)) {
@@ -5268,9 +5589,14 @@ static void __ref elastic_dispatch(struct boot_owner *b, unsigned int cpu)
 				int ret = boot_idle_prepare_helper(t->cpu, cpu);
 
 				elastic_idle_complete(b, t->cpu, ret);
+				prefer_idle = false;
 				cond_resched();
 				continue;
 			}
+		}
+		if (early && prefer_idle && elastic_do_formal(w, local)) {
+			cond_resched();
+			continue;
 		}
 		if (atomic_read(&b->elastic_prepare)) {
 			for (i = 0; !t && i < b->nr_shards; i++)
@@ -5312,10 +5638,12 @@ static struct boot_owner *__init owner_alloc(struct boot_ready *ctx,
 	b->nr_shards = nr_node_ids;
 	b->elastic = cpuhp_elastic_requested();
 	b->idle_helpers = b->elastic && boot_idle_helpers_enabled();
+	b->early_prepare = early_prepare_requested;
 	b->permanent = b->elastic && smpboot_elastic_catalogue_ok();
 	if (b->permanent)
 		b->catalogue_generation = smpboot_elastic_generation();
 	b->first_cpu = nr_cpu_ids;
+	b->seed_cpu = ctx->pub[get_boot_cpu_id()].child;
 	b->diagnostic = trace_cpuhp_owner_enabled();
 	atomic_set(&b->trace_ready, 0);
 	b->shards = kcalloc(b->nr_shards, sizeof(*b->shards), GFP_KERNEL);
@@ -5334,6 +5662,7 @@ static struct boot_owner *__init owner_alloc(struct boot_ready *ctx,
 		raw_spin_lock_init(&b->shards[i].lock);
 		INIT_LIST_HEAD(&b->shards[i].ready);
 		INIT_LIST_HEAD(&b->shards[i].prepare);
+		INIT_LIST_HEAD(&b->shards[i].formal);
 		INIT_LIST_HEAD(&b->shards[i].idle_jobs);
 	}
 	for (cpu = 0; cpu < nr_cpu_ids; cpu++) {
@@ -5441,6 +5770,72 @@ static void __init elastic_reset_catalogue(struct boot_owner *b,
 	pr_info("CPUHP elastic: catalogue changed at SMT gate; rebuilt private inventory\n");
 }
 
+static void __init owner_close_early(struct boot_owner *b, struct boot_owner_target *t)
+{
+	unsigned int cpu = t->cpu;
+	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+	struct boot_stage *s = &b->ctx->stages[cpu];
+	struct x86_pub_target *p = &b->ctx->pub[cpu];
+	int ret;
+
+	lockdep_assert(lockdep_is_cpus_write_held());
+	if (t->kicked)
+		return;
+	if (t->prepare == OWNER_PREP_QUEUED || t->prepare == OWNER_PREP_ACTIVE ||
+	    !list_empty(&t->ready) || t->listed || t->full || t->ap_failed)
+		panic("CPUHP early prepare: CPU%u retained live work", cpu);
+	if (t->eligible && t->prepare == OWNER_PREP_BOUND && t->idle_ready && !t->idle_error)
+		panic("CPUHP early prepare: CPU%u lost a runnable kick", cpu);
+	if (atomic_read(&p->kick_refs) || p->thread_ready || p->onekick || st->wd_guard ||
+	    st->boot_assets || st->one_sample || st->ctrlprep || st->onekick ||
+	    READ_ONCE(per_cpu(x86_pub_target, cpu)) ||
+	    atomic_read(&st->ap_sync_state) != SYNC_STATE_DEAD)
+		panic("CPUHP early prepare: CPU%u retained unpublished boot state", cpu);
+	if (t->idle_error && !t->pre_failed)
+		owner_failed(b, t, nr_cpu_ids, CPUHP_OWNER_SINK, CPUHP_OWNER_IDLE_FAILED,
+			     t->idle_error);
+	if (!t->claimed) {
+		owner_target_event(b, cpu, CPUHP_OWNER_SINK, CPUHP_OWNER_CANCEL,
+				   t->failure, t->result ?: -EHOSTDOWN);
+		t->eligible = false;
+		t->cancelled = true;
+	}
+	if (!s->prep_undo && st->state != CPUHP_OFFLINE) {
+		/* The completed walk includes the last state, unlike a failed walk. */
+		if (st->state != CPUHP_BP_KICK_AP - 1)
+			panic("CPUHP early prepare: CPU%u has invalid state %d", cpu, st->state);
+		cpuhp_set_state(cpu, st, CPUHP_OFFLINE);
+		s->prep_undo = true;
+	}
+	if (s->prep_undo) {
+		ret = cpuhp_invoke_callback_range(false, cpu, st, CPUHP_OFFLINE);
+		if (ret)
+			panic("CPUHP early prepare: CPU%u PREPARE rollback failed (%d)", cpu, ret);
+		s->prep_undo = false;
+		t->undone = true;
+		owner_event(b, cpu, s->owner, CPUHP_OWNER_SINK, CPUHP_OWNER_UNDO,
+			    t->failure, t->shard, UINT_MAX, t->result);
+	}
+	if (st->state != CPUHP_OFFLINE || st->target != CPUHP_OFFLINE ||
+	    st->should_run || st->fail != CPUHP_INVALID)
+		panic("CPUHP early prepare: CPU%u did not return to OFFLINE", cpu);
+	/* Leave persistent, parked smpboot tasks and pool workers for ordinary online. */
+	WRITE_ONCE(st->cohort, false);
+	st->rollback = false;
+	st->last = NULL;
+	st->result = 0;
+}
+
+static void __init owner_close_early_targets(struct boot_owner *b, const struct cpumask *intended)
+{
+	unsigned int cpu;
+
+	for_each_cpu(cpu, intended) {
+		if (cpu != b->seed_cpu)
+			owner_close_early(b, &b->targets[cpu]);
+	}
+}
+
 static void __init elastic_epoch(struct boot_owner *b, const struct cpumask *intended)
 {
 	struct onekick_run *run = b->run;
@@ -5464,8 +5859,16 @@ static void __init elastic_epoch(struct boot_owner *b, const struct cpumask *int
 	}
 	if (!seed || b->permanent) {
 		for_each_cpu(cpu, intended) {
-			if (!b->targets[cpu].planned)
+			struct boot_owner_target *t = &b->targets[cpu];
+			enum boot_ahead_state state = b->ahead[cpu].state;
+
+			if (!t->planned)
 				elastic_plan(b, cpu);
+			if (b->early_prepare && !seed && owner_early_target(b, t) &&
+			    (state == AHEAD_READY || state == AHEAD_FAILED)) {
+				scoped_guard(raw_spinlock_irqsave, &b->shards[t->shard].lock)
+					elastic_queue_formal(b, t, CPUHP_OWNER_COORDINATOR);
+			}
 		}
 	}
 	for_each_cpu(cpu, &run->eligible)
@@ -5512,10 +5915,13 @@ static void __init elastic_epoch(struct boot_owner *b, const struct cpumask *int
 		b->retained = atomic_read(&b->ahead_used);
 	else
 		owner_ahead_stop(b, intended);
+	/* Main-wave early PREPARE is unwound at the single owner finish. */
 	for_each_cpu(cpu, intended) {
 		struct boot_stage *s = &b->ctx->stages[cpu];
 		struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
 
+		if (owner_early_target(b, &b->targets[cpu]))
+			continue;
 		if (!s->prep_undo)
 			continue;
 		if (cpuhp_invoke_callback_range(false, cpu, st, CPUHP_OFFLINE))
@@ -5611,12 +6017,69 @@ static void __init owner_epoch(struct boot_ready *ctx, struct onekick_run *run,
 	ctx->nr_rings = 0;
 }
 
+static void __init owner_early_report(struct boot_owner *b, const struct cpumask *intended,
+				     unsigned int prepares, unsigned int binds, unsigned int sent)
+{
+	struct {
+		unsigned int targets, prepares, bound, primary_kicks, sibling_kicks;
+		unsigned int prep_before_parent, bind_before_parent;
+		unsigned int prep_before_idle, bind_before_idle;
+		unsigned int failed, rolled_back, cancelled, dropped;
+	} c = {};
+	unsigned int cpu, seed = b->seed_cpu < nr_cpu_ids;
+	unsigned int seed_kicks = 0, seed_prepare = 0, seed_bind = 0;
+
+	for_each_cpu(cpu, intended) {
+		struct boot_owner_target *t = &b->targets[cpu];
+		struct boot_stage *s = &b->ctx->stages[cpu];
+		bool bound = t->prepare == OWNER_PREP_BOUND;
+
+		if (cpu == b->seed_cpu) {
+			seed_kicks = t->kicked;
+			seed_prepare = s->prep_started;
+			seed_bind = b->ctx->pub[cpu].thread_ready;
+			continue;
+		}
+		if ((t->kicked && (!bound || !t->claimed || t->pre_failed || t->undone)) ||
+		    (t->claimed && !t->kicked && !t->pre_failed) ||
+		    (bound && (!s->prep_started || (!t->kicked && !t->undone))) ||
+		    (t->dropped && (!bound || !t->pre_failed || !t->claimed)) ||
+		    (t->bind_before_parent && !t->prep_before_parent) ||
+		    (t->bind_before_idle && !t->prep_before_idle))
+			panic("CPUHP early prepare: inconsistent result for CPU%u", cpu);
+		c.targets++;
+		c.prepares += s->prep_started;
+		c.bound += bound;
+		c.primary_kicks += t->kicked && t->parent >= nr_cpu_ids;
+		c.sibling_kicks += t->kicked && t->parent < nr_cpu_ids;
+		c.prep_before_parent += t->prep_before_parent;
+		c.bind_before_parent += t->bind_before_parent;
+		c.prep_before_idle += t->prep_before_idle;
+		c.bind_before_idle += t->bind_before_idle;
+		c.failed += t->pre_failed;
+		c.rolled_back += t->undone;
+		c.cancelled += t->cancelled && !t->pre_failed;
+		c.dropped += t->dropped;
+	}
+	if (c.targets + seed != cpumask_weight(intended) ||
+	    seed_kicks + c.primary_kicks + c.sibling_kicks != sent ||
+	    c.primary_kicks + c.sibling_kicks + c.failed + c.cancelled != c.targets ||
+	    c.bound + seed_bind != binds ||
+	    c.prepares + seed_prepare != prepares)
+		panic("CPUHP early prepare: inconsistent final job reduction");
+	pr_info("CPUHP early prepare: version=1 admitted=1 targets=%u seed=%u seed_kicks=%u prepares=%u bound=%u primary_kicks=%u sibling_kicks=%u prep_before_parent=%u bind_before_parent=%u prep_before_idle=%u bind_before_idle=%u failed=%u rolled_back=%u cancelled=%u dropped=%u\n",
+		c.targets, seed, seed_kicks, c.prepares, c.bound,
+		c.primary_kicks, c.sibling_kicks, c.prep_before_parent, c.bind_before_parent,
+		c.prep_before_idle, c.bind_before_idle, c.failed, c.rolled_back,
+		c.cancelled, c.dropped);
+}
+
 static void __init owner_finish(struct boot_owner *b, const struct cpumask *intended)
 {
 	struct {
 		unsigned int entered, exited, claims, stages, prepares, prepared, prep_failed;
 		unsigned int binds, armed, sent, returned, pre_failed, ap_failed, undone, full;
-		unsigned int helpers, own_core, local, stolen, target_failed, registered;
+		unsigned int helpers, own_core, local, stolen, claimed_failed, registered;
 		unsigned int prep_jobs, prep_cpus, dual, prep_local, before_parent;
 		unsigned int before_seed, discarded, idle_queued, idle_done;
 		unsigned int idle_failed, idle_cancelled, idle_last;
@@ -5637,7 +6100,6 @@ static void __init owner_finish(struct boot_owner *b, const struct cpumask *inte
 		c.armed += w->armed;
 		c.sent += w->sent;
 		c.returned += w->returned;
-		c.pre_failed += w->failed;
 		c.helpers += !!w->claims;
 		c.own_core += w->own_core;
 		c.local += w->local;
@@ -5673,7 +6135,8 @@ static void __init owner_finish(struct boot_owner *b, const struct cpumask *inte
 		}
 		c.ap_failed += b->targets[cpu].ap_failed;
 		c.undone += b->targets[cpu].undone;
-		c.target_failed += b->targets[cpu].pre_failed;
+		c.pre_failed += t->pre_failed;
+		c.claimed_failed += t->claimed && t->pre_failed;
 		c.registered += t->claimed;
 		if ((t->full || t->ap_failed) &&
 		    (atomic_read(&b->ctx->pub[cpu].kick_refs) ||
@@ -5682,12 +6145,17 @@ static void __init owner_finish(struct boot_owner *b, const struct cpumask *inte
 			panic("CPUHP owner: CPU%u retained a retired AP/transport reference", cpu);
 	}
 	if (c.claims > cpumask_weight(intended) || c.entered != c.exited ||
-	    c.claims != c.sent + c.pre_failed || c.armed != c.sent ||
+	    c.claims != c.sent + c.claimed_failed || c.armed != c.sent ||
 	    c.sent != c.returned || c.sent != c.full + c.ap_failed ||
-	    c.prepares != c.prepared + c.prep_failed || c.target_failed != c.pre_failed ||
+	    c.prepares != c.prepared + c.prep_failed ||
+	    (!b->early_prepare && c.claimed_failed != c.pre_failed) ||
+	    (b->early_prepare && (atomic_read(&b->elastic_formal) ||
+				  atomic_read(&b->trace_ready))) ||
 	    c.registered != c.claims || c.full + 1 != cpumask_weight(&b->run->full))
 		panic("CPUHP owner: inconsistent final owner/target reduction");
 	b->run->sent = c.sent;
+	if (b->early_prepare)
+		owner_early_report(b, intended, c.prepares, c.binds, c.sent);
 	pr_info("CPUHP owner: version=1 admitted=1 epochs=%u intended=%u claims=%u stages=%u prepares=%u prepared=%u prep_failed=%u binds=%u armed=%u kicks=%u returns=%u full=%u pre_failed=%u ap_failed=%u undo=%u unclaimed=%u\n",
 		b->epoch, cpumask_weight(intended), c.claims, c.stages, c.prepares, c.prepared,
 		c.prep_failed, c.binds, c.armed, c.sent, c.returned, c.full, c.pre_failed,
@@ -5977,6 +6445,9 @@ static bool __init onekick_boot(struct boot_ready *ctx, unsigned int max_cpus)
 	bool handled = false;
 	bool direct = elastic_direct_setup();
 
+	if (early_prepare_requested &&
+	    (!direct || !kthread_ahead_requested || !boot_idle_helpers_enabled()))
+		return onekick_decline("requires elastic fast setup and admitted idle helpers");
 	if (owner_launch_requested)
 		pr_info("CPUHP owner request: version=1 owner_launch=1 onekick=%u ctrlprep=%u stageflow=%u kthprio=%u owner_shared=%u creators_requested=%u\n",
 			onekick_requested, ctrlprep_requested, stageflow_requested,
@@ -6101,6 +6572,10 @@ static bool __init onekick_boot(struct boot_ready *ctx, unsigned int max_cpus)
 				cpu, st->state, st->fail);
 			goto unlock;
 		}
+		if (early_prepare_requested && atomic_read(&st->ap_sync_state) != SYNC_STATE_DEAD) {
+			pr_info("CPUHP early prepare: CPU%u is not in AP sync DEAD\n", cpu);
+			goto unlock;
+		}
 		if (owner_launch_requested &&
 		    (cpu_to_node(cpu) < 0 || cpu_to_node(cpu) >= nr_node_ids)) {
 			onekick_decline("owner target has no valid NUMA shard");
@@ -6122,6 +6597,14 @@ static bool __init onekick_boot(struct boot_ready *ctx, unsigned int max_cpus)
 		}
 		ctx->pub[parent].child = cpu;
 	}
+#ifdef CONFIG_PROVE_LOCKING
+	if (early_prepare_requested && early_drop_cpu != UINT_MAX &&
+	    (early_drop_cpu >= nr_cpu_ids || !cpumask_test_cpu(early_drop_cpu, &intended) ||
+	     early_drop_cpu == ctx->pub[bp].child)) {
+		onekick_decline("early drop test requires a selected non-seed target");
+		goto unlock;
+	}
+#endif
 	if (kthprio_requested) {
 		if (!boot_kthprio_start()) {
 			onekick_decline("kthread queue index unavailable");
@@ -6186,10 +6669,15 @@ static bool __init onekick_boot(struct boot_ready *ctx, unsigned int max_cpus)
 				owner_ahead_stop(run->owner, &intended);
 			goto finish;
 		}
+		if (run->owner && run->owner->early_prepare && !ctrlprep_callbacks_ok()) {
+			owner_ahead_stop(run->owner, &intended);
+			pr_warn("CPUHP early prepare: unsupported PREPARE callback after SMT gate; closing epoch\n");
+			goto finish;
+		}
 		if (run->owner && run->owner->permanent &&
 		    run->owner->catalogue_generation != smpboot_elastic_generation()) {
 			elastic_reset_catalogue(run->owner, &intended);
-			if (!ctrlprep_callbacks_ok()) {
+			if (!run->owner->early_prepare && !ctrlprep_callbacks_ok()) {
 				pr_warn("CPUHP elastic: new unsupported PREPARE provider; closing epoch\n");
 				goto finish;
 			}
@@ -6210,6 +6698,8 @@ finish:
 	if (run->kthprio)
 		boot_kthprio_stop();
 	if (run->owner) {
+		if (run->owner->early_prepare)
+			owner_close_early_targets(run->owner, &intended);
 		owner_finish(run->owner, &intended);
 		boot_kthread_creators_end();
 		run->owner->creators = false;
@@ -6227,9 +6717,13 @@ finish:
 	for_each_cpu(cpu, &run->blocked) {
 		struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
 		struct x86_pub_target *p = &ctx->pub[cpu];
+		struct boot_owner *b = run->owner;
+		int result = st->result;
 
 		inspected++;
-		onekick_event(cpu, ONE_INSPECT, st->result ? st->result : -EHOSTDOWN);
+		if (b && owner_early_target(b, &b->targets[cpu]) && !b->targets[cpu].kicked)
+			result = b->targets[cpu].result;
+		onekick_event(cpu, ONE_INSPECT, result ?: -EHOSTDOWN);
 		if (cpu_online(cpu) && _cpu_down(cpu, 0, CPUHP_OFFLINE))
 			panic("CPUHP onekick: CPU%u could not roll back", cpu);
 		kfree(p->hv_input);
@@ -6268,6 +6762,8 @@ unlock:
 	cpus_write_unlock();
 	cpu_maps_update_done();
 free:
+	if (!handled)
+		owner_early_decline("single-kick owner admission failed");
 	owner_free(run->owner);
 	kfree(run->prep);
 	kfree(run->flow);
@@ -6369,7 +6865,7 @@ static bool __init cpuhp_ready_boot(unsigned int max_cpus)
 	kthread_init_work(&ctx.work, boot_ready_finish);
 	handled = onekick_boot(&ctx, max_cpus);
 	if (handled || owner_launch_requested || kthread_ahead_requested ||
-	    cpuhp_elastic_requested()) {
+	    cpuhp_elastic_requested() || early_prepare_requested) {
 		if (!handled)
 			pr_info("CPUHP owner: version=1 admitted=0; using ordinary bring-up\n");
 		WRITE_ONCE(cpuhp_boot_pipeline, false);
