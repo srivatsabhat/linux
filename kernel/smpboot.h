@@ -22,6 +22,12 @@ static inline void idle_threads_init(void) { }
 u64 __init smp_boot_start_stamp(void);
 #endif
 
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+void __init cpuhp_secondary_wave_report(u64 entry, u64 end, const char *clock);
+#else
+static inline void cpuhp_secondary_wave_report(u64 entry, u64 end, const char *clock) { }
+#endif
+
 #if defined(CONFIG_GENERIC_SMP_IDLE_THREAD) && defined(HAVE_CPUHP_BOOT_PREFETCH)
 bool __init boot_idle_helpers_enabled(void);
 int __init boot_idle_prepare_cpu(unsigned int cpu);

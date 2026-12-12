@@ -57,6 +57,16 @@ enum cpuhp_kthread_ahead_edge {
 	CPUHP_AHEAD_DEMAND,
 	CPUHP_AHEAD_DROP,
 };
+
+enum cpuhp_wave_edge {
+	CPUHP_WAVE_ELIGIBLE = 1,
+	CPUHP_WAVE_IDLE_READY,
+	CPUHP_WAVE_BUNDLE_READY,
+	CPUHP_WAVE_RUNNABLE,
+	CPUHP_WAVE_CLAIM,
+	CPUHP_WAVE_KICK,
+	CPUHP_WAVE_FULL,
+};
 #endif
 
 #if !defined(_TRACE_CPUHP_OWNER_H) || defined(TRACE_HEADER_MULTI_READ)
@@ -136,6 +146,23 @@ TRACE_EVENT(cpuhp_kthread_ahead,
 	TP_printk("version=1 epoch=%u target=%u edge=%u producer_cpu=%u producer_pid=%d threads=%u workers=%u before_claim=%u",
 		  __entry->epoch, __entry->target, __entry->edge, __entry->producer_cpu,
 		  __entry->producer_pid, __entry->threads, __entry->workers, __entry->before_claim)
+);
+
+/* Original boot-clock reading at the transition, not the merged trace timestamp. */
+TRACE_EVENT(cpuhp_wave_target,
+	TP_PROTO(unsigned int target, unsigned int edge, u64 stamp),
+	TP_ARGS(target, edge, stamp),
+	TP_STRUCT__entry(
+		__field(unsigned int, target)
+		__field(unsigned int, edge)
+		__field(u64, stamp)
+	),
+	TP_fast_assign(
+		__entry->target = target;
+		__entry->edge = edge;
+		__entry->stamp = stamp;
+	),
+	TP_printk("target=%u edge=%u stamp_ns=%llu", __entry->target, __entry->edge, __entry->stamp)
 );
 
 #endif /* _TRACE_CPUHP_OWNER_H */

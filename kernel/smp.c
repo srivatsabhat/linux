@@ -1280,6 +1280,7 @@ void __init smp_init(void)
 			pr_info("CPUHP row parts: launch_ns=%llu watchdog_ns=%llu topology_ns=%llu nmi_ns=%llu announce_ns=%llu cache_ns=%llu\n",
 				row_pass.launch, row_pass.watchdog, row_pass.topology,
 				row_pass.nmi, row_pass.announce, row_pass.cache);
+		cpuhp_secondary_wave_report(prepared, brought, clock);
 	}
 	boot_idle_report(start ? clock : "off");
 }

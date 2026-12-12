@@ -2632,6 +2632,7 @@ early_param("cpuhp.rowflow", parse_rowflow);
 static bool onekick_requested __initdata;
 static bool owner_launch_requested __initdata;
 static bool kthread_ahead_requested __initdata;
+static bool owner_fast_setup __initdata;
 static bool owner_shared_requested __ro_after_init;
 static bool owner_boot_active __ro_after_init;
 static bool owner_episode_active __ro_after_init;
@@ -2673,6 +2674,47 @@ static int __init parse_owner_launch(char *arg)
 	return arg ? kstrtobool(arg, &owner_launch_requested) : -EINVAL;
 }
 early_param("cpuhp.owner_launch", parse_owner_launch);
+
+static int __init parse_owner_fast_setup(char *arg)
+{
+	return arg ? kstrtobool(arg, &owner_fast_setup) : -EINVAL;
+}
+early_param("cpuhp.owner_fast_setup", parse_owner_fast_setup);
+
+static bool __init elastic_direct_setup(void)
+{
+	return owner_fast_setup && owner_launch_requested && onekick_requested &&
+		cpuhp_elastic_requested();
+}
+
+static __always_inline void secondary_target_event(unsigned int cpu, unsigned int edge)
+{
+	if (trace_cpuhp_wave_target_enabled())
+		trace_cpuhp_wave_target(cpu, edge, smp_boot_stamp());
+}
+
+static struct {
+	u64 admitted, first_kick, first_full, main_release, drained;
+	unsigned int targets;
+} secondary_wave __initdata;
+
+void __init cpuhp_secondary_wave_report(u64 entry, u64 end, const char *clock)
+{
+	u64 admitted = secondary_wave.admitted, kick = secondary_wave.first_kick;
+	u64 full = secondary_wave.first_full, release = secondary_wave.main_release;
+	u64 drained = secondary_wave.drained;
+
+	if (!secondary_wave.targets)
+		return;
+	if (!entry || entry > admitted || admitted > kick || kick > full ||
+	    full > release || release > drained || drained > end) {
+		pr_warn("CPUHP secondary wave: unavailable clock or incomplete seed milestones\n");
+		return;
+	}
+	pr_info("CPUHP secondary wave: version=1 clock=%s targets=%u admission_ns=%llu seed_prep_ns=%llu seed_ap_ns=%llu seed_join_ns=%llu main_wave_ns=%llu finish_ns=%llu total_ns=%llu\n",
+		clock, secondary_wave.targets, admitted - entry, kick - admitted, full - kick,
+		release - full, drained - release, end - drained, end - entry);
+}
 
 static int __init parse_kthread_ahead(char *arg)
 {
@@ -2943,7 +2985,7 @@ static bool owner_ready(struct boot_owner *b)
 }
 
 /* Private assets, idle task and SMT permission arrive independently. */
-static void elastic_make_launchable(struct boot_owner *b, struct boot_owner_target *t)
+static void __init elastic_make_launchable(struct boot_owner *b, struct boot_owner_target *t)
 {
 	struct boot_owner_shard *s = &b->shards[t->shard];
 	struct boot_ahead *a = &b->ahead[t->cpu];
@@ -2956,6 +2998,7 @@ static void elastic_make_launchable(struct boot_owner *b, struct boot_owner_targ
 	list_add_tail(&t->ready, &s->ready);
 	s->depth++;
 	atomic_inc(&b->elastic_ready);
+	secondary_target_event(t->cpu, CPUHP_WAVE_RUNNABLE);
 }
 
 static void __init elastic_idle_complete(struct boot_owner *b, unsigned int cpu, int ret)
@@ -2969,6 +3012,8 @@ static void __init elastic_idle_complete(struct boot_owner *b, unsigned int cpu,
 		t->idle_last = t->eligible && b->ahead[cpu].state == AHEAD_READY;
 	t->idle_error = ret;
 	t->idle_ready = true;
+	if (!ret)
+		secondary_target_event(cpu, CPUHP_WAVE_IDLE_READY);
 	elastic_make_launchable(b, t);
 	raw_spin_unlock_irqrestore(&s->lock, flags);
 }
@@ -2978,8 +3023,8 @@ static void __init elastic_idle_ready(struct boot_owner *b, unsigned int cpu)
 	elastic_idle_complete(b, cpu, boot_idle_prepare_cpu(cpu));
 }
 
-static void owner_publish(struct boot_owner *b, unsigned int cpu,
-			  unsigned int role, unsigned int reason)
+static void __init owner_publish(struct boot_owner *b, unsigned int cpu,
+				 unsigned int role, unsigned int reason)
 {
 	struct boot_owner_target *t = &b->targets[cpu];
 	struct boot_owner_shard *s = &b->shards[t->shard];
@@ -2990,6 +3035,7 @@ static void owner_publish(struct boot_owner *b, unsigned int cpu,
 		panic("CPUHP owner: duplicate eligibility for CPU%u", cpu);
 	t->eligible = true;
 	if (b->elastic) {
+		secondary_target_event(cpu, CPUHP_WAVE_ELIGIBLE);
 		elastic_make_launchable(b, t);
 	} else {
 		list_add_tail(&t->ready, &s->ready);
@@ -3049,6 +3095,8 @@ static void __ref owner_terminal(struct onekick_run *run, unsigned int cpu, int 
 	t->full = true;
 	if (b->elastic && READ_ONCE(b->first_cpu) == cpu)
 		WRITE_ONCE(b->first_full, smp_boot_stamp());
+	if (b->elastic)
+		secondary_target_event(cpu, CPUHP_WAVE_FULL);
 	owner_target_event(b, cpu, CPUHP_OWNER_AP, CPUHP_OWNER_FULL, CPUHP_OWNER_NONE, 0);
 	boot_kthread_creator_online(cpu);
 	if (child < nr_cpu_ids)
@@ -3105,6 +3153,8 @@ static void __init owner_build_bundle(struct boot_owner *b, struct boot_owner_ta
 		a->built = true;
 		a->before_claim = !t->claimed;
 		a->state = AHEAD_READY;
+		if (b->elastic)
+			secondary_target_event(t->cpu, CPUHP_WAVE_BUNDLE_READY);
 		owner_ahead_event(t->cpu, CPUHP_AHEAD_READY, a);
 	}
 	if (b->idle_helpers && !list_empty(&t->idle_job))
@@ -4919,6 +4969,7 @@ owner_take(struct boot_owner_worker *w, unsigned int shard, unsigned int preferr
 		if (!list_empty(&s->ready)) {
 			t = list_first_entry(&s->ready, struct boot_owner_target, ready);
 			atomic_dec(&b->elastic_ready);
+			secondary_target_event(t->cpu, CPUHP_WAVE_CLAIM);
 		}
 	} else if (preferred < nr_cpu_ids) {
 		if (b->targets[preferred].eligible &&
@@ -5084,6 +5135,8 @@ static void __init owner_launch(struct boot_owner_worker *w,
 	}
 	owner_target_event(b, cpu, CPUHP_OWNER_WORKER, CPUHP_OWNER_KICK, CPUHP_OWNER_NONE, 0);
 	onekick_event(cpu, ONE_KICK, 0);
+	if (b->elastic)
+		secondary_target_event(cpu, CPUHP_WAVE_KICK);
 	ret = x86_boot_send_kick(cpu, &tx->kick);
 	tx->result = ret;
 	w->returned++;
@@ -5248,6 +5301,7 @@ static struct boot_owner *__init owner_alloc(struct boot_ready *ctx,
 					    const struct cpumask *intended)
 {
 	struct boot_owner *b;
+	bool direct = elastic_direct_setup();
 	unsigned int cpu, i;
 
 	b = kzalloc_obj(*b);
@@ -5289,7 +5343,8 @@ static struct boot_owner *__init owner_alloc(struct boot_ready *ctx,
 		w->cpu = cpu;
 		w->boot = b;
 		atomic_set(&w->enrolled, 0);
-		INIT_WORK(&w->work, owner_work);
+		if (!direct)
+			INIT_WORK(&w->work, owner_work);
 		t->cpu = cpu;
 		t->owner = nr_cpu_ids;
 		t->parent = nr_cpu_ids;
@@ -5306,8 +5361,18 @@ static struct boot_owner *__init owner_alloc(struct boot_ready *ctx,
 			a->assets.tag_kthreads = true;
 			init_completion(&a->done);
 		}
-		if (cpumask_test_cpu(cpu, intended) && !topology_is_primary_thread(cpu))
+		if (!direct && cpumask_test_cpu(cpu, intended) &&
+		    !topology_is_primary_thread(cpu))
 			t->parent = topology_get_primary_thread(cpu);
+	}
+	if (direct) {
+		/* Invert the unique primary -> child links already validated under the writer. */
+		for_each_cpu_or(cpu, intended, cpumask_of(get_boot_cpu_id())) {
+			unsigned int child = ctx->pub[cpu].child;
+
+			if (child < nr_cpu_ids)
+				b->targets[child].parent = cpu;
+		}
 	}
 	return b;
 failed:
@@ -5904,11 +5969,13 @@ drain:
 static bool __init onekick_boot(struct boot_ready *ctx, unsigned int max_cpus)
 {
 	static struct cpumask intended __initdata;
+	static nodemask_t checked_nodes __initdata;
 	const struct cpumask *primary = cpuhp_get_primary_thread_mask();
 	unsigned int bp = get_boot_cpu_id(), left, cpu, first_sibling, inspected = 0;
 	struct onekick_run *run;
 	const char *why;
 	bool handled = false;
+	bool direct = elastic_direct_setup();
 
 	if (owner_launch_requested)
 		pr_info("CPUHP owner request: version=1 owner_launch=1 onekick=%u ctrlprep=%u stageflow=%u kthprio=%u owner_shared=%u creators_requested=%u\n",
@@ -5987,11 +6054,26 @@ static bool __init onekick_boot(struct boot_ready *ctx, unsigned int max_cpus)
 				break;
 		}
 	}
+	if (direct)
+		nodes_clear(checked_nodes);
 	for_each_cpu(cpu, &intended) {
-		if (!cpu_possible(cpu) || try_online_node(cpu_to_node(cpu))) {
+		int nid;
+
+		if (!cpu_possible(cpu)) {
+			onekick_decline("target CPU not possible");
+			goto free;
+		}
+		nid = cpu_to_node(cpu);
+		if (direct && (nid < 0 || nid >= nr_node_ids)) {
+			onekick_decline("invalid target NUMA node");
+			goto free;
+		}
+		if ((!direct || !node_isset(nid, checked_nodes)) && try_online_node(nid)) {
 			pr_info("CPUHP onekick declined: CPU%u or its node unavailable\n", cpu);
 			goto free;
 		}
+		if (direct)
+			node_set(nid, checked_nodes);
 		ctx->pub[cpu].child = nr_cpu_ids;
 	}
 	ctx->pub[bp].child = nr_cpu_ids;
@@ -5999,6 +6081,10 @@ static bool __init onekick_boot(struct boot_ready *ctx, unsigned int max_cpus)
 	cpus_write_lock();
 	if (cpu_hotplug_disabled || num_online_cpus() != 1) {
 		onekick_decline("hotplug disabled or not exclusively on the boot CPU");
+		goto unlock;
+	}
+	if (direct && !nodes_subset(checked_nodes, node_online_map)) {
+		onekick_decline("target nodes changed before admission");
 		goto unlock;
 	}
 	if (!onekick_callbacks_ok(run))
@@ -6018,6 +6104,10 @@ static bool __init onekick_boot(struct boot_ready *ctx, unsigned int max_cpus)
 		if (owner_launch_requested &&
 		    (cpu_to_node(cpu) < 0 || cpu_to_node(cpu) >= nr_node_ids)) {
 			onekick_decline("owner target has no valid NUMA shard");
+			goto unlock;
+		}
+		if (direct && !node_isset(cpu_to_node(cpu), checked_nodes)) {
+			onekick_decline("target node changed before admission");
 			goto unlock;
 		}
 		if (cpumask_test_cpu(cpu, primary))
@@ -6070,6 +6160,11 @@ static bool __init onekick_boot(struct boot_ready *ctx, unsigned int max_cpus)
 		run->owner->creators = true;
 		WRITE_ONCE(owner_boot_active, true);
 		WRITE_ONCE(owner_episode_active, true);
+		if (direct) {
+			secondary_wave.admitted = smp_boot_stamp();
+			pr_info("CPUHP owner fast setup: nodes=%u targets=%u sender_wq=0\n",
+				nodes_weight(checked_nodes), cpumask_weight(&intended));
+		}
 		pr_info("CPUHP owner admitted: version=1 owner_launch=1 owner_shared=%u creators_requested=%u\n",
 			cpuhp_owner_shared(), boot_kthread_creators_requested());
 	}
@@ -6101,7 +6196,16 @@ static bool __init onekick_boot(struct boot_ready *ctx, unsigned int max_cpus)
 		}
 	}
 	cpumask_and(&run->eligible, primary, &intended);
+	if (direct && first_sibling < nr_cpu_ids)
+		secondary_wave.main_release = smp_boot_stamp();
 	onekick_epoch(ctx, run, &intended);
+	if (direct && first_sibling < nr_cpu_ids) {
+		secondary_wave.drained = smp_boot_stamp();
+		secondary_wave.first_kick = READ_ONCE(run->owner->first_kick);
+		secondary_wave.first_full = READ_ONCE(run->owner->first_full);
+		if (cpumask_subset(&intended, &run->full))
+			secondary_wave.targets = cpumask_weight(&intended);
+	}
 finish:
 	if (run->kthprio)
 		boot_kthprio_stop();
@@ -6178,6 +6282,7 @@ static bool __init cpuhp_ready_boot(unsigned int max_cpus)
 	static struct cpumask mask __initdata, waiting __initdata;
 	unsigned int cpu, left;
 	bool handled = true;
+	bool direct = elastic_direct_setup();
 
 	if (!boot_ready_policy)
 		return onekick_decline("ready preparation not selected");
@@ -6199,11 +6304,13 @@ static bool __init cpuhp_ready_boot(unsigned int max_cpus)
 		ctx.tx = kcalloc(nr_cpu_ids, sizeof(*ctx.tx), GFP_KERNEL);
 		if (!ctx.tx)
 			return onekick_decline("native send allocation failed");
-		/* Do not wait on unrelated system work while holding the hotplug writer. */
-		ctx.send_wq = alloc_workqueue("cpuhp_send", WQ_PERCPU, 1);
-		if (!ctx.send_wq) {
-			kfree(ctx.tx);
-			return onekick_decline("sender workqueue allocation failed");
+		/* Elastic owners dispatch via their bound CPUHP task, never this workqueue. */
+		if (!direct) {
+			ctx.send_wq = alloc_workqueue("cpuhp_send", WQ_PERCPU, 1);
+			if (!ctx.send_wq) {
+				kfree(ctx.tx);
+				return onekick_decline("sender workqueue allocation failed");
+			}
 		}
 	}
 	if (boot_ready_policy >= BOOT_READY_STAGE) {
@@ -6211,7 +6318,9 @@ static bool __init cpuhp_ready_boot(unsigned int max_cpus)
 		ctx.capacity = BOOT_READY_BURST;
 		ctx.combined = combined_requested && pipeline_requested &&
 			boot_ready_policy == BOOT_READY_PREP && x86_boot_can_pipeline();
-		if (ctx.combined) {
+		if (ctx.combined && direct) {
+			ctx.capacity = nr_cpu_ids;
+		} else if (ctx.combined) {
 			ctx.group = kcalloc(nr_cpu_ids, sizeof(*ctx.group), GFP_KERNEL);
 			if (!ctx.group) {
 				pr_warn("CPUHP combined: group allocation failed; retaining pipeline\n");
@@ -6223,9 +6332,10 @@ static bool __init cpuhp_ready_boot(unsigned int max_cpus)
 		}
 		ctx.stages = kcalloc(ctx.capacity, sizeof(*ctx.stages), GFP_KERNEL);
 		if (!ctx.stages) {
-			if (ctx.combined)
+			if (ctx.group != ctx.small)
 				kfree(ctx.group);
-			destroy_workqueue(ctx.send_wq);
+			if (ctx.send_wq)
+				destroy_workqueue(ctx.send_wq);
 			kfree(ctx.tx);
 			return onekick_decline("private stage allocation failed");
 		}
