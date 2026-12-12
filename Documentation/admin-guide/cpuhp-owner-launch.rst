@@ -8,6 +8,11 @@ single-kick boot path. Its default is off. It does not change ordinary CPU
 hotplug, native INIT/SIPI timing, required callbacks, or the all-CPUs-online
 endpoint. It is not a claim of hardware qualification or a performance result.
 
+This design note describes the fixed-pool prototype. Its A/B labels refer
+to the original same-image experiment, not the four source checkpoints in
+:doc:`cascaded-cpu-bringup`. For elastic (``auto``) mode, benchmark setup
+and measured results, use that guide.
+
 Selection and admission
 -----------------------
 
@@ -26,7 +31,8 @@ default-off selector. Neither makes a declined owner run an owner treatment.
 
 ``cpuhp.kthread_ahead=1`` additionally selects rolling, target-specific private
 thread/worker creation. It defaults off and requires an admitted owner boot
-and a positive, validated numeric creator pool. The combined candidate uses
+and, in the fixed-pool mode described here, a positive, validated numeric
+creator pool. The fixed-pool candidate uses
 ``cpuhp.boot_creators=8`` and ``cpuhp.kthread_ahead=1``; its historical control
 uses ``cpuhp.boot_creators=0 cpuhp.kthread_ahead=0 cpuhp.owner_launch=0``.
 Numeric creator users without ahead retain their existing policy. A emits

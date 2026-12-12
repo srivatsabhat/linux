@@ -52,6 +52,7 @@ Booting the kernel
    kernel-parameters
    efi-stub
    initrd
+   cascaded-cpu-bringup
    cpuhp-owner-launch
    cpuhp-owner-shared
 

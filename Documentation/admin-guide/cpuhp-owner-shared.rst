@@ -3,6 +3,11 @@
 Owner-boot shared callbacks and cache diagnostics
 =================================================
 
+This describes the numeric-creator checkpoint and its flat cache
+rendezvous. In elastic mode the cache callback is unchanged, but
+stop-machine acknowledgements are sharded. See :doc:`cascaded-cpu-bringup`
+for the elastic-mode completion counters and benchmark controls.
+
 These are experimental additions to the admitted distributed-owner boot,
 not replacements for CPU hotplug registration or cache initialization.
 ``cpuhp.owner_shared=1`` is optional and defaults off.  It enables only the
@@ -31,7 +36,7 @@ Eligibility ledger
   immutable topology/reservation and activation protocol has not been
   established, so this payload neither batches attachments nor removes
   that exclusion.  Existing membership alone is not proof of safe reuse.
-* Delayed x86 cache initialization: diagnostics only.  All existing
+* Delayed x86 cache initialization in numeric mode: diagnostics only. All existing
   stop-machine states, acknowledgements, interrupt barriers, cache-disable
   exclusion, CR0/CR4/TLB operations, MTRR programming and PAT programming
   remain.  There is no alternative cache mechanism or ordering-equivalence

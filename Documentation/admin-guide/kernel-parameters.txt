@@ -1034,6 +1034,12 @@ Kernel parameters
 			on every CPU online, such as boot, and resume from suspend.
 			Default: 10000
 
+	cpuhp.boot_creators=	[X86-64,EARLY] Creator policy for experimental
+			owner-driven boot. 0 (default): off. 1-8: request a
+			fixed pool. auto: let fully online hotplug threads
+			build private target roles or launch ready CPUs.
+			The auto policy requires owner_launch and kthread_ahead.
+
 	cpuhp.discovery=	[X86-64,EARLY] Experimental native AMD boot
 			optimization, only in admitted cpuhp.ready=prep.
 			identify: pre-read AP-private brand words after microcode
@@ -1075,6 +1081,10 @@ Kernel parameters
 			drain. Ineligible callbacks retain boot-CPU ownership.
 			Does not change ordinary runtime hotplug. Default: off.
 
+	cpuhp.kthread_ahead=	[X86-64,EARLY] Prepare per-target smpboot and
+			workqueue threads ahead of launch during admitted owner
+			boot. Requires a creator policy. Default: off.
+
 	cpuhp.kthprio=	[X86-64,EARLY] During batched single-kick with boot-CPU
 			PREPARE, let kthreadd pick the staging request of the
 			target being joined ahead of other staged requests.
@@ -1102,6 +1112,16 @@ Kernel parameters
 			logs the admission failure and falls back.
 			Requires ready=prep, pipeline, combined and pubflow.
 			Default: off.
+
+	cpuhp.owner_launch=	[X86-64,EARLY] Let fully online CPUs claim boot
+			targets, perform audited PREPARE callbacks, and issue
+			native kicks. Admission and other required selectors:
+			Documentation/admin-guide/cascaded-cpu-bringup.rst.
+			Default: off.
+
+	cpuhp.owner_shared=	[X86-64,EARLY] Reuse completed per-node RCU worker
+			setup during an admitted owner boot. Does not enable
+			timer-migration batching. Default: off.
 
 	cpuhp.rowflow=	[X86-64,EARLY] With pubflow enabled, run watchdog setup
 			on its own CPU, guard shared hard-detector registration,
