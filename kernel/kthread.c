@@ -33,6 +33,7 @@
 #include <linux/pid_namespace.h>
 #include <trace/events/sched.h>
 
+#include "boot-bulk.h"
 #include "boot-kthread.h"
 #include "boot-prep.h"
 
@@ -60,6 +61,7 @@ struct kthread_create_info
 	struct boot_kthread_creator *creator;
 	struct boot_creator_request_trace creator_trace;
 	bool supply_request;
+	bool bulk_direct;
 
 	/* Result passed back to kthread_create() from kthreadd. */
 	struct task_struct *result;
@@ -259,6 +261,13 @@ struct boot_kthread_pool {
 	bool supply_stopping, supply_hint;
 	struct boot_kthread_creator *creators;
 	wait_queue_head_t drained;
+	atomic_t fork_active, fork_peak;
+};
+
+struct boot_creator_direct {
+	spinlock_t lock;
+	struct completion drained;
+	unsigned int submitted, inflight, failed, cancelled;
 };
 
 struct boot_kthread_creator {
@@ -271,9 +280,10 @@ struct boot_kthread_creator {
 	bool supplying, supply_again;
 	int error;
 	int saved_fork_node;
+	struct boot_creator_direct direct;
 };
 
-/* Publication, queues and counters are protected by kthread_create_lock. */
+/* Publication and legacy queues/counters are protected by kthread_create_lock. */
 static struct boot_kthread_pool *boot_creators __read_mostly;
 
 static bool boot_supply_ready(struct boot_kthread_creator *creator)
@@ -424,10 +434,18 @@ bool __init boot_elastic_fork_enter(unsigned int cpu)
 		return false;
 	}
 	c = &pool->creators[cpu];
-	c->pool = pool;
-	c->cpu = cpu;
-	c->id = cpu;
-	c->task = current;
+	if (!c->task) {
+		if (boot_bulk_fork_active()) {
+			spin_lock_init(&c->direct.lock);
+			init_completion(&c->direct.drained);
+		}
+		c->pool = pool;
+		c->cpu = cpu;
+		c->id = cpu;
+		c->task = current;
+	} else if (WARN_ON_ONCE(c->task != current)) {
+		return false;
+	}
 	/*
 	 * Per-CPU actors cannot migrate cgroups. Preserve the inherited fork
 	 * guard until their child has completed its own context checks.
@@ -462,6 +480,16 @@ static void boot_creator_request_done(struct kthread_create_info *create,
 				   cancelled || error ? 0 : task_pid_nr(current),
 				   cancelled || error ? 0 : task_ppid_nr(current),
 				   create->node, !error && !cancelled, error);
+	if (create->bulk_direct) {
+		struct boot_creator_direct *direct = &creator->direct;
+
+		guard(spinlock)(&direct->lock);
+		direct->cancelled += cancelled;
+		direct->failed += error && !cancelled;
+		if (!--direct->inflight)
+			complete_all(&direct->drained);
+		return;
+	}
 	guard(spinlock)(&kthread_create_lock);
 	creator->inflight--;
 	pool->stats.inflight--;
@@ -490,6 +518,100 @@ static int boot_creator_child_setup(struct kthread_create_info *create)
 	return ret;
 }
 
+static bool boot_creator_key_valid(const struct boot_kthread_key *key)
+{
+	return system_state == SYSTEM_SCHEDULING && key->slot &&
+		(key->kind == BKT_SMPBOOT ||
+		 (key->kind == BKT_WORKQUEUE && key->slot <= 2)) &&
+		key->target < nr_cpu_ids && cpu_possible(key->target) &&
+		!cpu_online(key->target);
+}
+
+static void boot_creator_trace_queue(struct boot_kthread_creator *creator,
+				     struct kthread_create_info *create)
+{
+	const struct boot_kthread_key *key = &create->boot_key;
+
+	create->creator_trace = (struct boot_creator_request_trace) {
+		.target = key->target, .kind = key->kind, .slot = key->slot,
+		.issuer_cpu = raw_smp_processor_id(), .issuer_pid = task_pid_nr(current),
+		.creator = creator->id, .creator_pid = task_pid_nr(creator->task),
+		.creator_cpu = -1, .node = create->node,
+	};
+	trace_boot_kthread_request(&create->creator_trace, BCR_QUEUE, 0, 0,
+				   NUMA_NO_NODE, false, 0);
+}
+
+static void boot_creator_trace_pick(struct boot_kthread_creator *creator,
+				    struct kthread_create_info *create, unsigned int cpu,
+				    unsigned int old_id, pid_t old_pid)
+{
+	create->creator_trace.creator = creator->id;
+	create->creator_trace.creator_pid = task_pid_nr(current);
+	create->creator_trace.creator_cpu = cpu;
+	create->creator_trace.creator_parent = task_ppid_nr(current);
+	if (old_id != creator->id)
+		trace_boot_kthread_reassign(&create->creator_trace, old_id, old_pid);
+	boot_kthread_mark(&create->boot_key, BKT_DEQUEUE, 0, 0);
+	trace_boot_kthread_request(&create->creator_trace, BCR_PICK, 0, 0,
+				   create->node, false, creator->error);
+}
+
+static void boot_creator_fork_started(struct boot_kthread_pool *pool)
+{
+	int n = atomic_inc_return_relaxed(&pool->fork_active);
+	int peak = atomic_read(&pool->fork_peak);
+
+	/* Telemetry only; no routing or child lifetime depends on this counter. */
+	while (n > peak && !atomic_try_cmpxchg_relaxed(&pool->fork_peak, &peak, n))
+		;
+}
+
+static bool boot_creator_fork_direct(struct kthread_create_info *create)
+{
+	const struct boot_kthread_key *key = &create->boot_key;
+	struct boot_kthread_pool *pool;
+	struct boot_kthread_creator *creator;
+	struct kthread *kt;
+	unsigned int cpu;
+
+	if (!boot_creators_auto || !boot_bulk_fork_active() || !boot_creator_key_valid(key))
+		return false;
+	kt = tsk_is_kthread(current);
+	if (!kt || !test_bit(KTHREAD_BOOT_ELASTIC, &kt->flags) ||
+	    !boot_bulk_fork_target(key->target))
+		return false;
+
+	/* Enlisted FULL actors are pinned; the coordinator joins them before close. */
+	pool = READ_ONCE(boot_creators);
+	if (WARN_ON_ONCE(!pool))
+		return false;
+	cpu = raw_smp_processor_id();
+	creator = &pool->creators[cpu];
+	if (WARN_ON_ONCE(creator->task != current))
+		return false;
+
+	create->creator = creator;
+	create->bulk_direct = true;
+	scoped_guard(spinlock, &creator->direct.lock) {
+		if (!creator->direct.inflight++)
+			reinit_completion(&creator->direct.drained);
+	}
+	creator->direct.submitted++;
+	boot_creator_trace_queue(creator, create);
+	boot_kthread_mark(key, BKT_ENQUEUE, 0, 0);
+	boot_creator_fork_started(pool);
+	boot_creator_trace_pick(creator, create, cpu, creator->id, 0);
+	if (creator->error) {
+		boot_kthread_mark(key, BKT_CLONED, 0, creator->error);
+		kthread_create_failed(create, creator->error);
+	} else {
+		create_kthread(create);
+	}
+	atomic_dec(&pool->fork_active);
+	return true;
+}
+
 static struct task_struct *boot_creator_enqueue(struct kthread_create_info *create,
 						bool *inline_create)
 {
@@ -499,11 +621,7 @@ static struct task_struct *boot_creator_enqueue(struct kthread_create_info *crea
 	struct kthread *kt;
 	unsigned int i;
 
-	if (!pool || system_state != SYSTEM_SCHEDULING || !key->slot ||
-	    (key->kind != BKT_SMPBOOT && key->kind != BKT_WORKQUEUE) ||
-	    (key->kind == BKT_WORKQUEUE && key->slot > 2) ||
-	    key->target >= nr_cpu_ids || !cpu_possible(key->target) ||
-	    cpu_online(key->target))
+	if (!pool || !boot_creator_key_valid(key))
 		return NULL;
 	kt = tsk_is_kthread(current);
 	if (boot_creators_auto) {
@@ -539,12 +657,6 @@ static struct task_struct *boot_creator_enqueue(struct kthread_create_info *crea
 	if (!*inline_create)
 		pool->cursor = (creator->id + 1) % pool->stats.nr;
 	create->creator = creator;
-	create->creator_trace = (struct boot_creator_request_trace) {
-		.target = key->target, .kind = key->kind, .slot = key->slot,
-		.issuer_cpu = raw_smp_processor_id(), .issuer_pid = task_pid_nr(current),
-		.creator = creator->id, .creator_pid = task_pid_nr(creator->task),
-		.creator_cpu = -1, .node = create->node,
-	};
 	if (!*inline_create) {
 		list_add_tail(&create->list, &creator->pending);
 		__set_bit(creator->id, &pool->demand_mask);
@@ -554,8 +666,7 @@ static struct task_struct *boot_creator_enqueue(struct kthread_create_info *crea
 	pool->stats.pending++;
 	pool->stats.inflight++;
 	pool->stats.submitted++;
-	trace_boot_kthread_request(&create->creator_trace, BCR_QUEUE, 0, 0,
-				   NUMA_NO_NODE, false, 0);
+	boot_creator_trace_queue(creator, create);
 	return get_task_struct(creator->task);
 }
 
@@ -578,18 +689,12 @@ static void boot_creator_pick(struct boot_kthread_creator *creator,
 	creator->active = 1;
 	pool->stats.active++;
 	pool->stats.peak = max(pool->stats.peak, pool->stats.active);
+	if (boot_creators_auto && boot_bulk_fork_active())
+		boot_creator_fork_started(pool);
 	creator->requests++;
 	creator->remote += cpu != pool->boot_cpu;
 	pool->stats.remote += cpu != pool->boot_cpu;
-	create->creator_trace.creator = creator->id;
-	create->creator_trace.creator_pid = task_pid_nr(current);
-	create->creator_trace.creator_cpu = cpu;
-	create->creator_trace.creator_parent = task_ppid_nr(current);
-	if (reserved != creator)
-		trace_boot_kthread_reassign(&create->creator_trace, old_id, old_pid);
-	boot_kthread_mark(&create->boot_key, BKT_DEQUEUE, 0, 0);
-	trace_boot_kthread_request(&create->creator_trace, BCR_PICK, 0, 0,
-				   create->node, false, creator->error);
+	boot_creator_trace_pick(creator, create, cpu, old_id, old_pid);
 }
 
 static struct kthread_create_info *boot_creator_demand(struct boot_kthread_creator *creator)
@@ -627,6 +732,8 @@ static void boot_creator_execute(struct boot_kthread_creator *creator,
 	scoped_guard(spinlock, &kthread_create_lock) {
 		creator->active = 0;
 		pool->stats.active--;
+		if (boot_creators_auto && boot_bulk_fork_active())
+			atomic_dec(&pool->fork_active);
 		boot_creator_drained(pool);
 		wake = boot_creators_auto ? NULL : boot_supply_next(pool);
 	}
@@ -1058,6 +1165,33 @@ free_pool:
 	return ret;
 }
 
+static void __init boot_creator_direct_drain(struct boot_kthread_pool *pool)
+{
+	unsigned int cpu, submitted = 0;
+
+	for_each_possible_cpu(cpu) {
+		struct boot_kthread_creator *creator = &pool->creators[cpu];
+		struct boot_creator_direct *direct = &creator->direct;
+
+		if (!direct->submitted)
+			continue;
+		wait_for_completion(&direct->drained);
+		/* Pair with the last child before freeing the creator array. */
+		guard(spinlock)(&direct->lock);
+		WARN_ON_ONCE(direct->inflight);
+		submitted += direct->submitted;
+		pool->stats.submitted += direct->submitted;
+		pool->stats.completed += direct->submitted;
+		pool->stats.failed += direct->failed;
+		pool->stats.cancelled += direct->cancelled;
+		if (cpu != pool->boot_cpu)
+			pool->stats.remote += direct->submitted;
+	}
+	WARN_ON_ONCE(atomic_read(&pool->fork_active));
+	pool->stats.peak = atomic_read(&pool->fork_peak);
+	boot_bulk_fork_direct_count(submitted);
+}
+
 /**
  * boot_kthread_creators_end - close, drain and destroy the boot fork daemons
  *
@@ -1081,6 +1215,8 @@ void __init boot_kthread_creators_end(void)
 	}
 	wait_event(pool->drained, !READ_ONCE(pool->stats.inflight) &&
 		   !READ_ONCE(pool->stats.active) && !READ_ONCE(pool->stats.pending));
+	if (boot_creators_auto && boot_bulk_fork_active())
+		boot_creator_direct_drain(pool);
 	scoped_guard(spinlock, &kthread_create_lock)
 		trace_boot_kthread_pool(BCP_DRAINED, &pool->stats, 0);
 	boot_creators_stop(pool);
@@ -1093,7 +1229,7 @@ void __init boot_kthread_creators_end(void)
 		unsigned int actors = 0, remote = 0, cpu;
 
 		for_each_possible_cpu(cpu) {
-			if (pool->creators[cpu].requests) {
+			if (pool->creators[cpu].requests || pool->creators[cpu].direct.submitted) {
 				actors++;
 				remote += cpu != pool->boot_cpu;
 			}
@@ -1132,6 +1268,8 @@ static struct task_struct *boot_creator_enqueue(struct kthread_create_info *crea
 }
 
 static void boot_creator_inline(struct kthread_create_info *create) { }
+
+static bool boot_creator_fork_direct(struct kthread_create_info *create) { return false; }
 
 static void boot_creator_request_done(struct kthread_create_info *create,
 				      int error, bool cancelled)
@@ -1547,7 +1685,12 @@ static void create_kthread(struct kthread_create_info *create)
 	current->pref_node_fork = create->node;
 #endif
 	/* We want our own signal handler (we take no signals by default). */
-	pid = kernel_thread(kthread, create, create->full_name, flags);
+#ifdef HAVE_BOOT_BULK_FORK
+	if (create->bulk_direct)
+		pid = kernel_thread_boot(kthread, create, create->full_name, flags, key.target);
+	else
+#endif
+		pid = kernel_thread(kthread, create, create->full_name, flags);
 	boot_kthread_mark(&key, BKT_CLONED, max(pid, 0), min(pid, 0));
 	if (creator)
 		trace_boot_kthread_request(&sample, BCR_FORK, max(pid, 0), 0,
@@ -1575,6 +1718,7 @@ struct task_struct *__kthread_create_on_node(int (*threadfn)(void *data),
 	create->node = node;
 	create->creator = NULL;
 	create->supply_request = false;
+	create->bulk_direct = false;
 	create->done = &done;
 	create->boot_key = key ? *key : (struct boot_kthread_key){};
 	create->full_name = kvasprintf(GFP_KERNEL, namefmt, args);
@@ -1582,6 +1726,9 @@ struct task_struct *__kthread_create_on_node(int (*threadfn)(void *data),
 		task = ERR_PTR(-ENOMEM);
 		goto free_create;
 	}
+
+	if (key && boot_creator_fork_direct(create))
+		goto wait;
 
 	spin_lock(&kthread_create_lock);
 	task = boot_creator_enqueue(create, &inline_create);
@@ -1606,6 +1753,7 @@ struct task_struct *__kthread_create_on_node(int (*threadfn)(void *data),
 	} else {
 		wake_up_process(kthreadd_task);
 	}
+wait:
 	/*
 	 * Wait for completion in killable state, for I might be chosen by
 	 * the OOM killer while kthreadd is trying to allocate memory for

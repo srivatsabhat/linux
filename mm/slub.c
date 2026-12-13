@@ -7394,13 +7394,32 @@ __refill_objects_any(struct kmem_cache *s, void **p, gfp_t gfp, unsigned int min
 }
 #endif
 
+static __always_inline unsigned int
+refill_from_new_slabs(struct kmem_cache *s, void **p, gfp_t gfp,
+		      unsigned int min, unsigned int max, int node)
+{
+	unsigned int refilled = 0;
+	struct slab *slab;
+
+	do {
+		slab = new_slab(s, gfp, SLAB_ALLOC_DEFAULT, node);
+		if (!slab)
+			break;
+
+		stat(s, ALLOC_SLAB);
+		refilled += alloc_from_new_slab(s, slab, p + refilled,
+					       max - refilled, /* allow_spin = */ true);
+	} while (refilled < min);
+
+	return refilled;
+}
+
 static unsigned int
 refill_objects(struct kmem_cache *s, void **p, gfp_t gfp, unsigned int min,
 	       unsigned int max)
 {
 	int local_node = numa_mem_id();
 	unsigned int refilled;
-	struct slab *slab;
 
 	refilled = __refill_objects_node(s, p, gfp, min, max,
 					 get_node(s, local_node),
@@ -7410,25 +7429,59 @@ refill_objects(struct kmem_cache *s, void **p, gfp_t gfp, unsigned int min,
 
 	refilled += __refill_objects_any(s, p + refilled, gfp, min - refilled,
 					 max - refilled);
-	if (refilled >= min)
-		return refilled;
-
-new_slab:
-
-	slab = new_slab(s, gfp, SLAB_ALLOC_DEFAULT, local_node);
-	if (!slab)
-		goto out;
-
-	stat(s, ALLOC_SLAB);
-
-	refilled += alloc_from_new_slab(s, slab, p + refilled, max - refilled,
-					/* allow_spin = */ true);
-
 	if (refilled < min)
-		goto new_slab;
+		refilled += refill_from_new_slabs(s, p + refilled, gfp,
+						  min - refilled, max - refilled,
+						  local_node);
 
-out:
 	return refilled;
+}
+
+bool kmem_cache_has_local_bulk(struct kmem_cache *s)
+{
+	return !IS_ENABLED(CONFIG_SLUB_TINY) && !kmem_cache_debug(s);
+}
+
+/*
+ * Like the opportunistic first pass of ___slab_alloc() for an explicit node.
+ * Don't use the per-CPU sheaves (which may contain other nodes' objects),
+ * reclaim or use emergency reserves for a full vector, or silently turn this
+ * into individual allocations for a debug cache. The caller owns the returned
+ * prefix, which may be empty.
+ */
+unsigned int kmem_cache_alloc_local_bulk_noprof(struct kmem_cache *s, gfp_t gfp,
+						int node, unsigned int size, void **p)
+{
+	const struct slab_alloc_context ac = {
+		.caller_addr = _RET_IP_,
+		.orig_size = s->object_size,
+		.alloc_flags = SLAB_ALLOC_DEFAULT,
+	};
+	gfp_t local_gfp = (gfp & (GFP_NOWAIT | __GFP_ACCOUNT)) |
+			   __GFP_NOMEMALLOC | __GFP_NOWARN | __GFP_THISNODE;
+	unsigned int nr = 0, kfence = 0;
+	void *obj;
+
+	if (!size || node < 0 || node >= nr_node_ids || !get_node(s, node) ||
+	    !kmem_cache_has_local_bulk(s) || !slab_pre_alloc_hook(s, gfp))
+		return 0;
+
+	obj = kfence_alloc(s, s->object_size, gfp | __GFP_THISNODE);
+	if (unlikely(obj)) {
+		p[nr++] = obj;
+		kfence = 1;
+	}
+	if (nr < size)
+		nr += __refill_objects_node(s, p + nr, local_gfp, size - nr,
+					    size - nr, get_node(s, node), true);
+	if (nr < size)
+		nr += refill_from_new_slabs(s, p + nr, local_gfp, size - nr,
+					    size - nr, node);
+	stat_add(s, ALLOC_SLOWPATH, nr - kfence);
+
+	if (!nr || !slab_post_alloc_hook(s, gfp, nr, p, &ac))
+		return 0;
+	return nr;
 }
 
 static bool __kmem_cache_alloc_bulk(struct kmem_cache *s, gfp_t flags,

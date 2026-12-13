@@ -50,6 +50,7 @@
 #include <linux/ns/ns_common_types.h>
 #include <linux/capability.h>
 #include <linux/cpu.h>
+#include <linux/cpuset.h>
 #include <linux/cgroup.h>
 #include <linux/security.h>
 #include <linux/hugetlb.h>
@@ -111,6 +112,7 @@
 #include <linux/tick.h>
 #include <linux/unwind_deferred.h>
 #include <linux/pgalloc.h>
+#include <linux/sizes.h>
 #include <linux/uaccess.h>
 
 #include <asm/mmu_context.h>
@@ -119,6 +121,7 @@
 
 /* For dup_mmap(). */
 #include "../mm/internal.h"
+#include "boot-bulk.h"
 #include "smpboot.h"
 
 #include <trace/events/sched.h>
@@ -193,6 +196,301 @@ static inline void free_task_struct(struct task_struct *tsk)
 {
 	kmem_cache_free(task_struct_cachep, tsk);
 }
+
+struct boot_bulk_request {
+	unsigned int cpu;
+	bool idle;
+	struct boot_bulk_epoch *epoch;
+};
+
+#ifdef HAVE_BOOT_BULK_FORK
+/* Bound spare backing, not the number of issuers or targets. */
+#define BOOT_BULK_REFILL_MAX	32
+#define BOOT_BULK_REFILL_BYTES	SZ_128K
+
+struct boot_bulk_stats {
+	unsigned int refills, allocated, discarded, idle, typed;
+	unsigned int cross_target_batches, cross_target_consumed;
+};
+
+struct boot_bulk_stock {
+	spinlock_t lock;
+	struct mutex refill;
+	struct boot_bulk_stats stats;
+	unsigned int nr, first_target;
+	bool cross_target;
+	void *objects[BOOT_BULK_REFILL_MAX];
+} ____cacheline_aligned_in_smp;
+
+struct boot_bulk_epoch {
+	cpumask_var_t intended;
+	struct boot_bulk_stock *stocks;
+	nodemask_t nodes;
+	unsigned int quantum;
+	atomic_t misses, unwind, fault;
+	unsigned int direct;
+};
+
+static struct boot_bulk_epoch *boot_bulk_epoch __read_mostly;
+static unsigned int boot_bulk_fault_cpu __ro_after_init = UINT_MAX;
+
+#ifdef CONFIG_PROVE_LOCKING
+static int __init boot_bulk_fault_setup(char *arg)
+{
+	return arg ? kstrtouint(arg, 0, &boot_bulk_fault_cpu) : -EINVAL;
+}
+early_param("cpuhp.bulk_fork_fault_cpu", boot_bulk_fault_setup);
+#endif
+
+static void __init boot_bulk_report(int ret, unsigned int targets, unsigned int nodes,
+				   const struct boot_bulk_stats *s, unsigned int misses,
+				   unsigned int direct, unsigned int unwind, unsigned int fault)
+{
+	pr_info("CPUHP bulk fork: ret=%d targets=%u nodes=%u refills=%u allocated=%u consumed=%u discarded=%u idle=%u typed=%u misses=%u fallback=%u cross_target_batches=%u cross_target_consumed=%u direct=%u unwind=%u fault=%u\n",
+		ret, targets, nodes, s->refills, s->allocated, s->idle + s->typed,
+		s->discarded, s->idle, s->typed, misses, misses, s->cross_target_batches,
+		s->cross_target_consumed, direct, unwind, fault);
+}
+
+int __init boot_bulk_fork_begin(const struct cpumask *intended)
+{
+	struct boot_bulk_epoch *epoch;
+	unsigned int cpu, nid, targets = cpumask_weight(intended);
+	int ret = -EINVAL;
+
+	lockdep_assert_cpus_held();
+	if (!targets || !cpumask_subset(intended, cpu_possible_mask) ||
+	    cpumask_test_cpu(get_boot_cpu_id(), intended) ||
+	    cpumask_intersects(intended, cpu_online_mask) ||
+	    (boot_bulk_fault_cpu != UINT_MAX &&
+	     (boot_bulk_fault_cpu >= nr_cpu_ids ||
+	      !cpumask_test_cpu(boot_bulk_fault_cpu, intended))))
+		goto reject;
+	ret = -EOPNOTSUPP;
+	if (system_state != SYSTEM_SCHEDULING || task_pid_nr(current) != 1 ||
+	    !kmem_cache_has_local_bulk(task_struct_cachep))
+		goto reject;
+	ret = -EBUSY;
+	if (READ_ONCE(boot_bulk_epoch))
+		goto reject;
+	ret = -ENOMEM;
+	epoch = kzalloc_obj(*epoch);
+	if (!epoch)
+		goto reject;
+	if (!alloc_cpumask_var(&epoch->intended, GFP_KERNEL))
+		goto free_epoch;
+	epoch->stocks = kvcalloc(nr_node_ids, sizeof(*epoch->stocks), GFP_KERNEL);
+	if (!epoch->stocks)
+		goto free_mask;
+
+	for_each_cpu(cpu, intended) {
+		int node = cpu_to_node(cpu);
+
+		if (node < 0 || node >= nr_node_ids) {
+			ret = -EINVAL;
+			goto free_stocks;
+		}
+		node_set(node, epoch->nodes);
+	}
+	for_each_node_mask(nid, epoch->nodes) {
+		spin_lock_init(&epoch->stocks[nid].lock);
+		mutex_init(&epoch->stocks[nid].refill);
+	}
+	epoch->quantum = clamp_t(unsigned int, BOOT_BULK_REFILL_BYTES / arch_task_struct_size,
+				 2, BOOT_BULK_REFILL_MAX);
+	cpumask_copy(epoch->intended, intended);
+	/* Publish the initialized target membership and stocks to the issuers. */
+	smp_store_release(&boot_bulk_epoch, epoch);
+	pr_info("CPUHP bulk fork admission: quantum=%u task_bytes=%zu\n",
+		epoch->quantum, (size_t)arch_task_struct_size);
+	return 0;
+
+free_stocks:
+	kvfree(epoch->stocks);
+free_mask:
+	free_cpumask_var(epoch->intended);
+free_epoch:
+	kfree(epoch);
+reject:
+	boot_bulk_report(ret, targets, 0, &(struct boot_bulk_stats){}, 0, 0, 0, 0);
+	return ret;
+}
+
+void __init boot_bulk_fork_end(void)
+{
+	struct boot_bulk_epoch *epoch = xchg(&boot_bulk_epoch, NULL);
+	struct boot_bulk_stats stats = {};
+	unsigned int nid;
+
+	lockdep_assert_cpus_held();
+	if (!epoch)
+		return;
+
+	/* The coordinator has joined every issuer; only unused objects remain. */
+	for_each_node_mask(nid, epoch->nodes) {
+		struct boot_bulk_stock *stock = &epoch->stocks[nid];
+		struct boot_bulk_stats *s = &stock->stats;
+
+		if (stock->nr)
+			kmem_cache_free_bulk(task_struct_cachep, stock->nr, stock->objects);
+		stats.discarded += stock->nr;
+		stats.refills += s->refills;
+		stats.allocated += s->allocated;
+		stats.idle += s->idle;
+		stats.typed += s->typed;
+		stats.cross_target_batches += s->cross_target_batches;
+		stats.cross_target_consumed += s->cross_target_consumed;
+	}
+	WARN_ON_ONCE(stats.allocated != stats.idle + stats.typed + stats.discarded);
+	boot_bulk_report(0, cpumask_weight(epoch->intended), nodes_weight(epoch->nodes), &stats,
+			 atomic_read(&epoch->misses), epoch->direct,
+			 atomic_read(&epoch->unwind), atomic_read(&epoch->fault));
+	kvfree(epoch->stocks);
+	free_cpumask_var(epoch->intended);
+	kfree(epoch);
+}
+
+static struct boot_bulk_epoch *boot_bulk_for_target(unsigned int cpu)
+{
+	/* Pair with begin; end follows the coordinator's issuer joins. */
+	struct boot_bulk_epoch *epoch = smp_load_acquire(&boot_bulk_epoch);
+
+	if (epoch && cpu < nr_cpu_ids && cpumask_test_cpu(cpu, epoch->intended))
+		return epoch;
+	return NULL;
+}
+
+bool boot_bulk_fork_active(void)
+{
+	return READ_ONCE(boot_bulk_epoch) != NULL;
+}
+
+bool boot_bulk_fork_target(unsigned int cpu)
+{
+	return boot_bulk_for_target(cpu) != NULL;
+}
+
+void boot_bulk_fork_direct_count(unsigned int count)
+{
+	struct boot_bulk_epoch *epoch = READ_ONCE(boot_bulk_epoch);
+
+	if (epoch)
+		epoch->direct = count;
+}
+
+static bool boot_bulk_root_memcg(void)
+{
+#ifdef CONFIG_MEMCG
+	if (memcg_kmem_online()) {
+		struct obj_cgroup *objcg = current_obj_cgroup();
+
+		return !objcg || obj_cgroup_is_root(objcg);
+	}
+#endif
+	return true;
+}
+
+static struct task_struct *boot_bulk_pop(struct boot_bulk_stock *stock,
+					const struct boot_bulk_request *req)
+{
+	lockdep_assert_held(&stock->lock);
+
+	if (stock->first_target == nr_cpu_ids) {
+		stock->first_target = req->cpu;
+	} else if (stock->first_target != req->cpu) {
+		stock->stats.cross_target_consumed++;
+		if (!stock->cross_target) {
+			stock->stats.cross_target_batches++;
+			stock->cross_target = true;
+		}
+	}
+	if (req->idle)
+		stock->stats.idle++;
+	else
+		stock->stats.typed++;
+	return stock->objects[--stock->nr];
+}
+
+static noinline struct task_struct *
+boot_bulk_get_task(struct boot_bulk_request *req, int node)
+{
+	struct boot_bulk_epoch *epoch = boot_bulk_for_target(req->cpu);
+	struct boot_bulk_stock *stock;
+	unsigned int nr;
+
+	if (!epoch)
+		return NULL;
+
+	/*
+	 * Explicit preferred-node allocations must not borrow other nodes'
+	 * objects. The original allocator handles memoryless nodes, pressure,
+	 * or any context that cannot share root-memcg allocations.
+	 */
+	if (!IS_ENABLED(CONFIG_NUMA))
+		node = 0;
+	if (node < 0 || node >= nr_node_ids || node != cpu_to_node(req->cpu) ||
+	    !node_isset(node, epoch->nodes) ||
+	    !node_state(node, N_NORMAL_MEMORY) ||
+	    (cpusets_enabled() && !node_isset(node, cpuset_current_mems_allowed)) ||
+	    !boot_bulk_root_memcg())
+		goto miss;
+
+	stock = &epoch->stocks[node];
+	scoped_guard(spinlock, &stock->lock) {
+		if (stock->nr) {
+			req->epoch = epoch;
+			return boot_bulk_pop(stock, req);
+		}
+	}
+
+	/* The refiller fills an empty stock; forks never run under either lock. */
+	scoped_guard(mutex, &stock->refill) {
+		scoped_guard(spinlock, &stock->lock) {
+			if (stock->nr) {
+				req->epoch = epoch;
+				return boot_bulk_pop(stock, req);
+			}
+		}
+		stock->stats.refills++;
+		nr = kmem_cache_alloc_local_bulk(task_struct_cachep, GFP_KERNEL, node,
+						 epoch->quantum, stock->objects);
+		if (!nr)
+			goto miss;
+		guard(spinlock)(&stock->lock);
+		stock->nr = nr;
+		stock->stats.allocated += nr;
+		stock->first_target = nr_cpu_ids;
+		stock->cross_target = false;
+		req->epoch = epoch;
+		return boot_bulk_pop(stock, req);
+	}
+miss:
+	atomic_inc(&epoch->misses);
+	return NULL;
+}
+
+static bool boot_bulk_fault(struct boot_bulk_request *req)
+{
+	return IS_ENABLED(CONFIG_PROVE_LOCKING) && req && req->epoch &&
+		req->cpu == boot_bulk_fault_cpu &&
+		atomic_cmpxchg_relaxed(&req->epoch->fault, 0, 1) == 0;
+}
+
+static void boot_bulk_unwind(struct boot_bulk_request *req)
+{
+	if (req && req->epoch)
+		atomic_inc(&req->epoch->unwind);
+}
+#else
+static inline struct task_struct *boot_bulk_get_task(struct boot_bulk_request *req,
+						      int node)
+{
+	return NULL;
+}
+
+static inline bool boot_bulk_fault(struct boot_bulk_request *req) { return false; }
+static inline void boot_bulk_unwind(struct boot_bulk_request *req) { }
+#endif
 
 #ifdef CONFIG_VMAP_STACK
 /*
@@ -913,14 +1211,17 @@ void set_task_stack_end_magic(struct task_struct *tsk)
 	*stackend = STACK_END_MAGIC;	/* for overflow detection */
 }
 
-static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
+static struct task_struct *dup_task_struct(struct task_struct *orig, int node,
+					   struct boot_bulk_request *bulk)
 {
 	struct task_struct *tsk;
 	int err;
 
 	if (node == NUMA_NO_NODE)
 		node = tsk_fork_get_node(orig);
-	tsk = alloc_task_struct_node(node);
+	tsk = bulk ? boot_bulk_get_task(bulk, node) : NULL;
+	if (!tsk)
+		tsk = alloc_task_struct_node(node);
 	if (!tsk)
 		return NULL;
 
@@ -2024,7 +2325,8 @@ static __latent_entropy struct task_struct *copy_process_internal(
 					int trace,
 					int node,
 					struct kernel_clone_args *args,
-					struct task_struct *idle_leader)
+					struct task_struct *idle_leader,
+					struct boot_bulk_request *bulk)
 {
 	int pidfd = -1, retval;
 	struct task_struct *p;
@@ -2141,7 +2443,7 @@ static __latent_entropy struct task_struct *copy_process_internal(
 		goto fork_out;
 
 	retval = -ENOMEM;
-	p = dup_task_struct(current, node);
+	p = dup_task_struct(current, node, bulk);
 	if (!p)
 		goto fork_out;
 	/*
@@ -2344,6 +2646,11 @@ static __latent_entropy struct task_struct *copy_process_internal(
 		goto bad_fork_cleanup_io;
 
 	stackleak_task_init(p);
+
+	if (unlikely(boot_bulk_fault(bulk))) {
+		retval = -ENOMEM;
+		goto bad_fork_cleanup_thread;
+	}
 
 	if (pid != &init_struct_pid) {
 		pid = alloc_pid(p->nsproxy->pid_ns_for_children, args->set_tid,
@@ -2676,6 +2983,7 @@ bad_fork_free:
 	put_task_stack(p);
 	delayed_free_task(p);
 fork_out:
+	boot_bulk_unwind(bulk);
 	spin_lock_irq(&current->sighand->siglock);
 	hlist_del_init(&delayed.node);
 	spin_unlock_irq(&current->sighand->siglock);
@@ -2685,7 +2993,7 @@ fork_out:
 struct task_struct *copy_process(struct pid *pid, int trace, int node,
 				struct kernel_clone_args *args)
 {
-	return copy_process_internal(pid, trace, node, args, NULL);
+	return copy_process_internal(pid, trace, node, args, NULL, NULL);
 }
 
 static inline void init_idle_pids(struct task_struct *idle)
@@ -2742,9 +3050,11 @@ static void __init boot_idle_check_fork(struct task_struct *p, struct task_struc
 }
 #endif
 
-static struct task_struct * __init fork_idle_from(int cpu, struct task_struct *leader)
+static struct task_struct * __init fork_idle_from(int cpu, struct task_struct *leader,
+						  bool planned)
 {
 	struct task_struct *task;
+	struct boot_bulk_request bulk = { .cpu = cpu, .idle = true };
 	struct kernel_clone_args args = {
 		.flags		= CLONE_VM | CLONE_FS,
 		.fn		= &idle_dummy,
@@ -2753,7 +3063,8 @@ static struct task_struct * __init fork_idle_from(int cpu, struct task_struct *l
 		.idle		= 1,
 	};
 
-	task = copy_process_internal(&init_struct_pid, 0, cpu_to_node(cpu), &args, leader);
+	task = copy_process_internal(&init_struct_pid, 0, cpu_to_node(cpu), &args, leader,
+				     planned ? &bulk : NULL);
 	if (!IS_ERR(task)) {
 #if defined(CONFIG_GENERIC_SMP_IDLE_THREAD) && defined(HAVE_CPUHP_BOOT_PREFETCH)
 		if (leader)
@@ -2768,8 +3079,15 @@ static struct task_struct * __init fork_idle_from(int cpu, struct task_struct *l
 
 struct task_struct * __init fork_idle(int cpu)
 {
-	return fork_idle_from(cpu, NULL);
+	return fork_idle_from(cpu, NULL, false);
 }
+
+#ifdef HAVE_BOOT_BULK_FORK
+struct task_struct * __init boot_bulk_fork_idle(int cpu)
+{
+	return fork_idle_from(cpu, NULL, true);
+}
+#endif
 
 #if defined(CONFIG_GENERIC_SMP_IDLE_THREAD) && defined(HAVE_CPUHP_BOOT_PREFETCH)
 /* A real pre-exec PID1 thread, not a kthreadd child or a borrowed context. */
@@ -2797,7 +3115,7 @@ struct task_struct * __init fork_idle_helper(int cpu, struct task_struct *leader
 			 current->sighand != leader->sighand || current->mm ||
 			 current->cpus_ptr != &current->cpus_mask))
 		return ERR_PTR(-EINVAL);
-	return fork_idle_from(cpu, leader);
+	return fork_idle_from(cpu, leader, boot_bulk_fork_target(cpu));
 }
 #endif
 
@@ -2828,7 +3146,8 @@ struct task_struct *create_io_thread(int (*fn)(void *), void *arg, int node)
  * It copies the process, and if successful kick-starts
  * it and waits for it to finish using the VM if required.
  */
-pid_t kernel_clone(struct kernel_clone_args *args)
+static pid_t kernel_clone_internal(struct kernel_clone_args *args,
+				    struct boot_bulk_request *bulk)
 {
 	u64 clone_flags = args->flags;
 	struct completion vfork;
@@ -2882,7 +3201,8 @@ pid_t kernel_clone(struct kernel_clone_args *args)
 			trace = 0;
 	}
 
-	p = copy_process(NULL, trace, NUMA_NO_NODE, args);
+	p = bulk ? copy_process_internal(NULL, trace, NUMA_NO_NODE, args, NULL, bulk) :
+		   copy_process(NULL, trace, NUMA_NO_NODE, args);
 	add_latent_entropy();
 
 	if (IS_ERR(p))
@@ -2928,11 +3248,16 @@ pid_t kernel_clone(struct kernel_clone_args *args)
 	return nr;
 }
 
+pid_t kernel_clone(struct kernel_clone_args *args)
+{
+	return kernel_clone_internal(args, NULL);
+}
+
 /*
  * Create a kernel thread.
  */
-pid_t kernel_thread(int (*fn)(void *), void *arg, const char *name,
-		    unsigned long flags)
+static pid_t kernel_thread_internal(int (*fn)(void *), void *arg, const char *name,
+				     unsigned long flags, struct boot_bulk_request *bulk)
 {
 	struct kernel_clone_args args = {
 		.flags		= ((flags | CLONE_VM | CLONE_UNTRACED) & ~CSIGNAL),
@@ -2943,8 +3268,24 @@ pid_t kernel_thread(int (*fn)(void *), void *arg, const char *name,
 		.kthread	= 1,
 	};
 
-	return kernel_clone(&args);
+	return bulk ? kernel_clone_internal(&args, bulk) : kernel_clone(&args);
 }
+
+pid_t kernel_thread(int (*fn)(void *), void *arg, const char *name,
+		    unsigned long flags)
+{
+	return kernel_thread_internal(fn, arg, name, flags, NULL);
+}
+
+#ifdef HAVE_BOOT_BULK_FORK
+pid_t kernel_thread_boot(int (*fn)(void *), void *arg, const char *name,
+			 unsigned long flags, unsigned int cpu)
+{
+	struct boot_bulk_request bulk = { .cpu = cpu };
+
+	return kernel_thread_internal(fn, arg, name, flags, &bulk);
+}
+#endif
 
 /*
  * Create a user mode thread.

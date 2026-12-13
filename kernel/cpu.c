@@ -50,6 +50,7 @@
 
 #include "smpboot.h"
 #include "boot-prep.h"
+#include "boot-bulk.h"
 
 #ifdef HAVE_CPUHP_BOOT_PREFETCH
 #include <asm/boot-discovery.h>
@@ -2577,9 +2578,15 @@ enum boot_ready_policy {
 static enum boot_ready_policy boot_ready_policy __initdata;
 static bool early_prepare_requested __initdata;
 static bool early_prepare_declined __initdata;
+static bool bulk_prepare_requested __initdata;
+static bool bulk_prepare_declined __initdata;
 
 static void __init owner_early_decline(const char *why)
 {
+	if (bulk_prepare_requested && !bulk_prepare_declined) {
+		pr_info("CPUHP bulk prepare declined: %s\n", why);
+		bulk_prepare_declined = true;
+	}
 	if (early_prepare_requested && !early_prepare_declined) {
 		pr_info("CPUHP early prepare: version=1 admitted=0; %s\n", why);
 		early_prepare_declined = true;
@@ -2698,6 +2705,12 @@ static int __init parse_early_prepare(char *arg)
 }
 early_param("cpuhp.early_prepare", parse_early_prepare);
 
+static int __init parse_bulk_prepare(char *arg)
+{
+	return arg ? kstrtobool(arg, &bulk_prepare_requested) : -EINVAL;
+}
+early_param("cpuhp.bulk_prepare", parse_bulk_prepare);
+
 static bool __init elastic_direct_setup(void)
 {
 	return owner_fast_setup && owner_launch_requested && onekick_requested &&
@@ -2715,6 +2728,11 @@ static struct {
 	unsigned int targets;
 } secondary_wave __initdata;
 
+static struct {
+	u64 last_kick, last_full, ready_max, tail_ready, tail_claim, tail_ap;
+	unsigned int targets, tail_cpu;
+} bulk_wave __initdata;
+
 void __init cpuhp_secondary_wave_report(u64 entry, u64 end, const char *clock)
 {
 	u64 admitted = secondary_wave.admitted, kick = secondary_wave.first_kick;
@@ -2731,6 +2749,19 @@ void __init cpuhp_secondary_wave_report(u64 entry, u64 end, const char *clock)
 	pr_info("CPUHP secondary wave: version=1 clock=%s targets=%u admission_ns=%llu seed_prep_ns=%llu seed_ap_ns=%llu seed_join_ns=%llu main_wave_ns=%llu finish_ns=%llu total_ns=%llu\n",
 		clock, secondary_wave.targets, admitted - entry, kick - admitted, full - kick,
 		release - full, drained - release, end - drained, end - entry);
+	if (bulk_wave.targets) {
+		if (bulk_wave.targets + 1 != secondary_wave.targets ||
+		    bulk_wave.last_kick < release || bulk_wave.last_full < bulk_wave.last_kick ||
+		    bulk_wave.last_full > drained) {
+			pr_warn("CPUHP bulk wave unavailable: inconsistent main wave stamps\n");
+			return;
+		}
+		pr_info("CPUHP bulk wave: version=1 clock=%s main_targets=%u release_to_last_kick_ns=%llu last_kick_to_last_full_ns=%llu last_full_to_drain_ns=%llu drain_to_finish_ns=%llu ready_to_claim_max_ns=%llu tail_cpu=%u tail_ready_to_claim_ns=%llu tail_claim_to_kick_ns=%llu tail_kick_to_full_ns=%llu\n",
+			clock, bulk_wave.targets, bulk_wave.last_kick - release,
+			bulk_wave.last_full - bulk_wave.last_kick, drained - bulk_wave.last_full,
+			end - drained, bulk_wave.ready_max, bulk_wave.tail_cpu,
+			bulk_wave.tail_ready, bulk_wave.tail_claim, bulk_wave.tail_ap);
+	}
 }
 
 static int __init parse_kthread_ahead(char *arg)
@@ -2900,6 +2931,7 @@ struct boot_owner_target {
 	bool idle_ready, idle_queued, idle_last, listed, planned;
 	bool kicked, dropped, cancelled;
 	bool prep_before_parent, bind_before_parent, prep_before_idle, bind_before_idle;
+	u64 runnable_stamp, claim_stamp, kick_stamp, full_stamp;
 };
 
 enum boot_ahead_state {
@@ -2936,6 +2968,7 @@ struct boot_owner {
 	struct boot_owner_worker *workers;
 	struct boot_owner_target *targets;
 	struct boot_ahead *ahead;
+	struct smpboot_catalogue *catalogue;
 	unsigned int nr_shards, epoch;
 	atomic_t trace_ready, ahead_used, ahead_empty;
 	bool arch, creators, diagnostic, supplying;
@@ -3057,6 +3090,8 @@ static void __init elastic_make_launchable(struct boot_owner *b, struct boot_own
 		return;
 	}
 	t->listed = true;
+	if (b->catalogue)
+		t->runnable_stamp = smp_boot_stamp();
 	list_add_tail(&t->ready, &s->ready);
 	s->depth++;
 	atomic_inc(&b->elastic_ready);
@@ -3192,6 +3227,8 @@ static void __ref owner_publish_full(struct onekick_run *run, unsigned int cpu)
 		s = &b->shards[b->targets[child].shard];
 		raw_spin_lock_irqsave(&s->lock, flags);
 	}
+	if (b->catalogue)
+		b->targets[cpu].full_stamp = smp_boot_stamp();
 	/* Publish the finished callback state before another actor uses FULL. */
 	smp_mb__before_atomic();
 	cpumask_set_cpu(cpu, &run->full);
@@ -3263,6 +3300,7 @@ static void __init owner_build_bundle(struct boot_owner *b, struct boot_owner_ta
 	int ret, workers_ret;
 
 	a->assets.writer_pinned_roles = true;
+	a->assets.catalogue = b->catalogue;
 	ret = smpboot_prefetch_cpu(t->cpu, &a->assets);
 	workers_ret = wq_prefetch_cpu(t->cpu, &a->assets);
 	if (!ret)
@@ -5116,6 +5154,8 @@ owner_take(struct boot_owner_worker *w, unsigned int shard, unsigned int preferr
 	if (b->elastic) {
 		if (!list_empty(&s->ready)) {
 			t = list_first_entry(&s->ready, struct boot_owner_target, ready);
+			if (b->catalogue)
+				t->claim_stamp = smp_boot_stamp();
 			atomic_dec(&b->elastic_ready);
 			secondary_target_event(t->cpu, CPUHP_WAVE_CLAIM);
 		}
@@ -5209,6 +5249,7 @@ static void __init owner_stage_init(struct boot_owner_worker *w, struct boot_own
 	s->early = early;
 	s->assets.tag_kthreads = boot_kthread_creators_requested() || trace_cpuhp_kthread_enabled();
 	s->assets.audit_kthread_handoff = !!b->ahead;
+	s->assets.catalogue = b->catalogue;
 }
 
 static int __init owner_stage(struct boot_owner_worker *w, struct boot_owner_target *t)
@@ -5314,6 +5355,8 @@ static void __init owner_kick(struct boot_owner_worker *w, struct boot_owner_tar
 	onekick_event(cpu, ONE_KICK, 0);
 	if (b->elastic)
 		secondary_target_event(cpu, CPUHP_WAVE_KICK);
+	if (b->catalogue)
+		t->kick_stamp = smp_boot_stamp();
 	ret = x86_boot_send_kick(cpu, &tx->kick);
 	tx->result = ret;
 	w->returned++;
@@ -6187,10 +6230,51 @@ static void __init owner_finish(struct boot_owner *b, const struct cpumask *inte
 	}
 }
 
+static void __init owner_finish_bulk(struct boot_owner *b, const struct cpumask *intended)
+{
+	unsigned int preps = 0, installs = 0, threads = 0, groups = 0, workers = 0, scalar = 0;
+	unsigned int cpu, main = 0;
+	bool valid = true;
+
+	for_each_cpu(cpu, intended) {
+		struct boot_owner_target *t = &b->targets[cpu];
+		struct boot_prep_assets *a = &b->ctx->stages[cpu].assets;
+
+		preps += b->ahead[cpu].assets.catalogue_preps + a->catalogue_preps;
+		installs += a->catalogue_installs;
+		threads += a->installed_threads;
+		groups += a->attach_groups;
+		workers += a->attached_workers;
+		scalar += a->scalar_groups;
+		if (cpu == b->seed_cpu)
+			continue;
+		if (!t->full || !t->runnable_stamp || t->claim_stamp < t->runnable_stamp ||
+		    t->kick_stamp < t->claim_stamp || t->full_stamp < t->kick_stamp) {
+			valid = false;
+			continue;
+		}
+		main++;
+		bulk_wave.last_kick = max(bulk_wave.last_kick, t->kick_stamp);
+		bulk_wave.ready_max = max(bulk_wave.ready_max, t->claim_stamp - t->runnable_stamp);
+		if (t->full_stamp <= bulk_wave.last_full)
+			continue;
+		bulk_wave.last_full = t->full_stamp;
+		bulk_wave.tail_cpu = cpu;
+		bulk_wave.tail_ready = t->claim_stamp - t->runnable_stamp;
+		bulk_wave.tail_claim = t->kick_stamp - t->claim_stamp;
+		bulk_wave.tail_ap = t->full_stamp - t->kick_stamp;
+	}
+	if (valid)
+		bulk_wave.targets = main;
+	pr_info("CPUHP bulk roles: version=1 targets=%u snapshots=1 catalogue_preps=%u catalogue_installs=%u installed_threads=%u attach_groups=%u attached_workers=%u scalar_groups=%u\n",
+		cpumask_weight(intended), preps, installs, threads, groups, workers, scalar);
+}
+
 static void __init owner_free(struct boot_owner *b)
 {
 	if (!b)
 		return;
+	kfree(b->catalogue);
 	kfree(b->ahead);
 	kfree(b->targets);
 	kfree(b->workers);
@@ -6445,6 +6529,8 @@ static bool __init onekick_boot(struct boot_ready *ctx, unsigned int max_cpus)
 	bool handled = false;
 	bool direct = elastic_direct_setup();
 
+	if (bulk_prepare_requested && !early_prepare_requested)
+		return onekick_decline("bulk preparation requires early PREPARE");
 	if (early_prepare_requested &&
 	    (!direct || !kthread_ahead_requested || !boot_idle_helpers_enabled()))
 		return onekick_decline("requires elastic fast setup and admitted idle helpers");
@@ -6641,6 +6727,29 @@ static bool __init onekick_boot(struct boot_ready *ctx, unsigned int max_cpus)
 			goto unlock;
 		}
 		run->owner->creators = true;
+		if (bulk_prepare_requested) {
+			struct boot_owner *b = run->owner;
+			struct smpboot_catalogue *c;
+
+			if (!b->permanent) {
+				onekick_decline("bulk smpboot roles are not boot-static");
+				goto unlock;
+			}
+			c = smpboot_snapshot_catalogue();
+			if (IS_ERR(c)) {
+				pr_info("CPUHP bulk catalogue unavailable: %pe\n", c);
+				onekick_decline("parallel smpboot catalogue unavailable");
+				goto unlock;
+			}
+			ret = boot_bulk_fork_begin(&intended);
+			if (ret) {
+				kfree(c);
+				pr_info("CPUHP bulk fork inventory unavailable: %d\n", ret);
+				onekick_decline("bulk fork inventory unavailable");
+				goto unlock;
+			}
+			b->catalogue = c;
+		}
 		WRITE_ONCE(owner_boot_active, true);
 		WRITE_ONCE(owner_episode_active, true);
 		if (direct) {
@@ -6676,6 +6785,11 @@ static bool __init onekick_boot(struct boot_ready *ctx, unsigned int max_cpus)
 		}
 		if (run->owner && run->owner->permanent &&
 		    run->owner->catalogue_generation != smpboot_elastic_generation()) {
+			if (run->owner->catalogue) {
+				owner_ahead_stop(run->owner, &intended);
+				pr_info("CPUHP bulk prepare: catalogue changed at SMT gate; closing episode\n");
+				goto finish;
+			}
 			elastic_reset_catalogue(run->owner, &intended);
 			if (!run->owner->early_prepare && !ctrlprep_callbacks_ok()) {
 				pr_warn("CPUHP elastic: new unsupported PREPARE provider; closing epoch\n");
@@ -6703,6 +6817,10 @@ finish:
 		owner_finish(run->owner, &intended);
 		boot_kthread_creators_end();
 		run->owner->creators = false;
+		if (run->owner->catalogue) {
+			owner_finish_bulk(run->owner, &intended);
+			boot_bulk_fork_end();
+		}
 		x86_boot_owner_end();
 		run->owner->arch = false;
 		WRITE_ONCE(owner_episode_active, false);
@@ -6865,7 +6983,7 @@ static bool __init cpuhp_ready_boot(unsigned int max_cpus)
 	kthread_init_work(&ctx.work, boot_ready_finish);
 	handled = onekick_boot(&ctx, max_cpus);
 	if (handled || owner_launch_requested || kthread_ahead_requested ||
-	    cpuhp_elastic_requested() || early_prepare_requested) {
+	    cpuhp_elastic_requested() || early_prepare_requested || bulk_prepare_requested) {
 		if (!handled)
 			pr_info("CPUHP owner: version=1 admitted=0; using ordinary bring-up\n");
 		WRITE_ONCE(cpuhp_boot_pipeline, false);

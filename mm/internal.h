@@ -24,6 +24,13 @@
 
 struct folio_batch;
 struct hstate;
+struct kmem_cache;
+
+bool kmem_cache_has_local_bulk(struct kmem_cache *s);
+unsigned int kmem_cache_alloc_local_bulk_noprof(struct kmem_cache *s, gfp_t gfp,
+						int node, unsigned int size, void **p);
+#define kmem_cache_alloc_local_bulk(...) \
+	alloc_hooks(kmem_cache_alloc_local_bulk_noprof(__VA_ARGS__))
 
 struct huge_bootmem_page {
 	struct list_head list;

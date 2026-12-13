@@ -8,6 +8,8 @@
 void __init smp_boot_group_stamps(u64 native, u64 publish, u64 rows, u64 end);
 void __init smp_boot_row_span(bool watchdog, u64 start, u64 end);
 
+struct smpboot_catalogue;
+
 struct boot_prep_assets {
 	struct list_head threads;
 	struct list_head buffers;
@@ -15,12 +17,16 @@ struct boot_prep_assets {
 	void __percpu *csd;
 	unsigned int nthreads, nbuffers, nworkers, ncsd;
 	unsigned int nhandoff_threads, nhandoff_workers, nmiss_threads, nmiss_workers;
+	const struct smpboot_catalogue *catalogue;
+	unsigned int catalogue_preps, catalogue_installs, installed_threads;
+	unsigned int attach_groups, attached_workers, scalar_groups;
 	bool tag_kthreads, audit_kthread_handoff, writer_pinned_roles;
 };
 
 #if defined(CONFIG_HOTPLUG_PARALLEL) && defined(CONFIG_X86_64) && \
 	defined(CONFIG_HOTPLUG_CPU) && defined(CONFIG_HOTPLUG_CORE_SYNC_FULL)
 #define HAVE_CPUHP_BOOT_PREFETCH
+struct smpboot_catalogue *__init smpboot_snapshot_catalogue(void);
 bool __init boot_elastic_fork_enter(unsigned int cpu);
 void __init boot_elastic_fork_leave(unsigned int cpu);
 bool boot_kthread_elastic_mode(void);

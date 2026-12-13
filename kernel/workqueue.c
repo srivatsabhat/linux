@@ -2778,7 +2778,7 @@ static cpumask_t *pool_allowed_cpus(struct worker_pool *pool)
 }
 
 /**
- * worker_attach_to_pool() - attach a worker to a pool
+ * worker_attach_to_pool_locked() - attach a worker to a pool
  * @worker: worker to be attached
  * @pool: the target pool
  *
@@ -2786,10 +2786,9 @@ static cpumask_t *pool_allowed_cpus(struct worker_pool *pool)
  * cpu-binding of @worker are kept coordinated with the pool across
  * cpu-[un]hotplugs.
  */
-static void worker_attach_to_pool(struct worker *worker,
-				  struct worker_pool *pool)
+static void worker_attach_to_pool_locked(struct worker *worker, struct worker_pool *pool)
 {
-	mutex_lock(&wq_pool_attach_mutex);
+	lockdep_assert_held(&wq_pool_attach_mutex);
 
 	/*
 	 * The wq_pool_attach_mutex ensures %POOL_DISASSOCIATED remains stable
@@ -2808,8 +2807,12 @@ static void worker_attach_to_pool(struct worker *worker,
 
 	list_add_tail(&worker->node, &pool->workers);
 	worker->pool = pool;
+}
 
-	mutex_unlock(&wq_pool_attach_mutex);
+static void worker_attach_to_pool(struct worker *worker, struct worker_pool *pool)
+{
+	guard(mutex)(&wq_pool_attach_mutex);
+	worker_attach_to_pool_locked(worker, pool);
 }
 
 static void unbind_worker(struct worker *worker)
@@ -2912,18 +2915,17 @@ static struct worker *alloc_pool_worker(struct worker_pool *pool, int id, bool q
 	return worker;
 }
 
-static void attach_and_start_worker(struct worker_pool *pool, struct worker *worker,
-				    const struct boot_kthread_key *key)
+static void prepare_pool_worker(struct worker_pool *pool, struct worker *worker,
+				const struct boot_kthread_key *key)
 {
 	if (worker->task) {
 		set_user_nice(worker->task, pool->attrs->nice);
 		boot_kthread_bind_mask(worker->task, pool_allowed_cpus(pool), key);
 	}
+}
 
-	/* successful, attach the worker to the pool */
-	worker_attach_to_pool(worker, pool);
-
-	/* start the newly created worker */
+static void start_pool_worker(struct worker_pool *pool, struct worker *worker)
+{
 	raw_spin_lock_irq(&pool->lock);
 
 	worker->pool->nr_workers++;
@@ -2938,6 +2940,14 @@ static void attach_and_start_worker(struct worker_pool *pool, struct worker *wor
 		wake_up_process(worker->task);
 
 	raw_spin_unlock_irq(&pool->lock);
+}
+
+static void attach_and_start_worker(struct worker_pool *pool, struct worker *worker,
+				    const struct boot_kthread_key *key)
+{
+	prepare_pool_worker(pool, worker, key);
+	worker_attach_to_pool(worker, pool);
+	start_pool_worker(pool, worker);
 }
 
 /**
@@ -7032,25 +7042,76 @@ void __init wq_discard_prefetch(struct boot_prep_assets *a)
 }
 #endif
 
-static bool wq_start_prefetched_worker(struct boot_prep_assets *a, struct worker_pool *pool)
+static struct worker *wq_find_prefetched_worker(struct boot_prep_assets *a,
+						 struct worker_pool *pool)
 {
-	struct boot_kthread_key key = wq_boot_key(pool);
 	struct worker *worker;
 
-	list_for_each_entry(worker, &a->workers, node) {
-		if (worker->pool != pool)
-			continue;
-		if (ida_alloc_max(&pool->worker_ida, 0, GFP_KERNEL) < 0)
-			break;
-		list_del_init(&worker->node);
-		if (a->audit_kthread_handoff) {
-			a->nhandoff_workers++;
-			trace_cpuhp_kthread_take(key.target, key.kind, key.slot,
-						 task_pid_nr(worker->task));
-		}
-		attach_and_start_worker(pool, worker, a->tag_kthreads ? &key : NULL);
-		return true;
+	list_for_each_entry(worker, &a->workers, node)
+		if (worker->pool == pool)
+			return worker;
+	return NULL;
+}
+
+static void wq_take_prefetched_worker(struct boot_prep_assets *a, struct worker *worker,
+				      const struct boot_kthread_key *key)
+{
+	list_del_init(&worker->node);
+	if (a->audit_kthread_handoff) {
+		a->nhandoff_workers++;
+		trace_cpuhp_kthread_take(key->target, key->kind, key->slot,
+					 task_pid_nr(worker->task));
 	}
+}
+
+static bool wq_start_prefetched_worker(struct boot_prep_assets *a, struct worker_pool *pool)
+{
+	struct worker *worker = wq_find_prefetched_worker(a, pool);
+	struct boot_kthread_key key = wq_boot_key(pool);
+
+	if (!worker || ida_alloc_max(&pool->worker_ida, 0, GFP_KERNEL) < 0)
+		return false;
+	wq_take_prefetched_worker(a, worker, &key);
+	attach_and_start_worker(pool, worker, a->tag_kthreads ? &key : NULL);
+	return true;
+}
+
+static bool wq_attach_first_workers(unsigned int cpu, struct boot_prep_assets *a)
+{
+	struct worker *first[NR_STD_WORKER_POOLS];
+	struct worker_pool *pool;
+	unsigned int nr = 0, i;
+
+	for_each_cpu_worker_pool(pool, cpu) {
+		struct worker *worker = wq_find_prefetched_worker(a, pool);
+
+		if (pool->nr_workers || !worker ||
+		    ida_alloc_max(&pool->worker_ida, 0, GFP_KERNEL) < 0)
+			goto release_ids;
+		first[nr++] = worker;
+	}
+	for (i = 0; i < nr; i++) {
+		struct worker *worker = first[i];
+		struct boot_kthread_key key = wq_boot_key(worker->pool);
+
+		wq_take_prefetched_worker(a, worker, &key);
+		prepare_pool_worker(worker->pool, worker, &key);
+	}
+	/* No fork, affinity change or wakeup inside the shared attachment lock. */
+	scoped_guard(mutex, &wq_pool_attach_mutex) {
+		for (i = 0; i < nr; i++)
+			worker_attach_to_pool_locked(first[i], first[i]->pool);
+	}
+	a->attach_groups++;
+	a->attached_workers += nr;
+	for (i = 0; i < nr; i++)
+		start_pool_worker(first[i]->pool, first[i]);
+	return true;
+
+release_ids:
+	while (nr)
+		ida_free(&first[--nr]->pool->worker_ida, 0);
+	a->scalar_groups++;
 	return false;
 }
 
@@ -7061,6 +7122,8 @@ int workqueue_prepare_cpu(unsigned int cpu)
 	int ret = 0;
 
 	trace_cpuhp_prep_cost(cpu, 1, true);
+	if (a && a->catalogue && wq_attach_first_workers(cpu, a))
+		goto done;
 	for_each_cpu_worker_pool(pool, cpu) {
 		if (pool->nr_workers)
 			continue;
@@ -7073,6 +7136,7 @@ int workqueue_prepare_cpu(unsigned int cpu)
 			break;
 		}
 	}
+done:
 	trace_cpuhp_prep_cost(cpu, 1, false);
 	return ret;
 }

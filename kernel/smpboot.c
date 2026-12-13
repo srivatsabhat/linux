@@ -35,6 +35,7 @@
 #endif
 
 #include "boot-kthread.h"
+#include "boot-bulk.h"
 #include "boot-prep.h"
 #include "smpboot.h"
 
@@ -93,7 +94,12 @@ static int __init idle_init_from(unsigned int cpu, struct task_struct *leader)
 		return leader ? -EALREADY : 0;
 
 #ifdef HAVE_CPUHP_BOOT_PREFETCH
-	tsk = leader ? fork_idle_helper(cpu, leader) : fork_idle(cpu);
+	if (leader)
+		tsk = fork_idle_helper(cpu, leader);
+	else if (boot_bulk_fork_target(cpu))
+		tsk = boot_bulk_fork_idle(cpu);
+	else
+		tsk = fork_idle(cpu);
 #else
 	tsk = fork_idle(cpu);
 #endif
@@ -721,6 +727,11 @@ void __init idle_threads_init(void)
 static LIST_HEAD(hotplug_threads);
 static DEFINE_MUTEX(smpboot_threads_lock);
 
+struct smpboot_catalogue {
+	unsigned int count;
+	struct smp_hotplug_thread *roles[] __counted_by(count);
+};
+
 int __init boot_owner_idle_prepare(unsigned int cpu)
 {
 	struct task_struct *idle;
@@ -788,6 +799,31 @@ unsigned long __init smpboot_elastic_generation(void)
 {
 	lockdep_assert(lockdep_is_cpus_write_held());
 	return smpboot_catalogue_generation;
+}
+
+struct smpboot_catalogue *__init smpboot_snapshot_catalogue(void)
+{
+	struct smpboot_catalogue *c;
+	struct smp_hotplug_thread *ht;
+	unsigned int i = 0, count;
+
+	lockdep_assert(lockdep_is_cpus_write_held());
+	guard(mutex)(&smpboot_threads_lock);
+	count = list_count_nodes(&hotplug_threads);
+	if (!count)
+		return ERR_PTR(-ENOENT);
+	c = kmalloc(struct_size(c, roles, count), GFP_KERNEL);
+	if (!c)
+		return ERR_PTR(-ENOMEM);
+	c->count = count;
+	list_for_each_entry(ht, &hotplug_threads, list) {
+		if (!ht->boot_static || (ht->create && !ht->parallel_create)) {
+			kfree(c);
+			return ERR_PTR(-EOPNOTSUPP);
+		}
+		c->roles[i++] = ht;
+	}
+	return c;
 }
 #else
 static inline void smpboot_catalogue_bump_generation(void) { }
@@ -951,6 +987,37 @@ struct smpboot_prefetch {
 };
 
 #ifdef HAVE_CPUHP_BOOT_PREFETCH
+static int __init smpboot_prefetch_catalogue(unsigned int cpu, struct boot_prep_assets *a)
+{
+	const struct smpboot_catalogue *c = a->catalogue;
+	struct boot_kthread_key key = { .target = cpu, .kind = BKT_SMPBOOT };
+	unsigned int i;
+
+	a->catalogue_preps++;
+	for (i = 0; i < c->count; i++) {
+		struct smp_hotplug_thread *ht = c->roles[i];
+		struct smpboot_prefetch *p;
+
+		if (!cpumask_test_cpu(cpu, ht->cpumask) || *per_cpu_ptr(ht->store, cpu))
+			continue;
+		p = kmalloc_node(sizeof(*p), GFP_KERNEL, cpu_to_node(cpu));
+		if (!p)
+			return -ENOMEM;
+		p->ht = ht;
+		p->slot = ++key.slot;
+		p->tsk = smpboot_alloc_thread(ht, cpu, &key);
+		if (IS_ERR(p->tsk)) {
+			int ret = PTR_ERR(p->tsk);
+
+			kfree(p);
+			return ret;
+		}
+		list_add_tail(&p->list, &a->threads);
+		a->nthreads++;
+	}
+	return 0;
+}
+
 int __init smpboot_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a)
 {
 	struct boot_kthread_key key = { .target = cpu, .kind = BKT_SMPBOOT };
@@ -958,6 +1025,9 @@ int __init smpboot_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a)
 	struct smp_hotplug_thread *ht;
 	int ret = 0;
 	LIST_HEAD(todo);
+
+	if (a->catalogue)
+		return smpboot_prefetch_catalogue(cpu, a);
 
 	/*
 	 * Snapshot the missing registrations, not the tasks. The BP's CPU
@@ -1075,6 +1145,20 @@ int smpboot_create_threads(unsigned int cpu)
 	struct smp_hotplug_thread *cur;
 	int ret = 0;
 
+	if (a && a->catalogue) {
+		const struct smpboot_catalogue *c = a->catalogue;
+		unsigned int i, before = a->nhandoff_threads;
+
+		/* One preparer owns this target. Only parallel-safe hooks were admitted. */
+		a->catalogue_installs++;
+		for (i = 0; i < c->count; i++) {
+			ret = __smpboot_create_thread(c->roles[i], cpu, a);
+			if (ret)
+				break;
+		}
+		a->installed_threads += a->nhandoff_threads - before;
+		return ret;
+	}
 	mutex_lock(&smpboot_threads_lock);
 	list_for_each_entry(cur, &hotplug_threads, list) {
 		ret = __smpboot_create_thread(cur, cpu, a);

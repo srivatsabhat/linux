@@ -28,6 +28,8 @@ struct smpboot_thread_data;
  *			unparked (cpu online)
  * @selfparking:	Thread is not parked by the park function.
  * @helper_create:	The create hook may run on a boot preparation helper.
+ * @parallel_create:	The create hook may run concurrently for different
+ *			offline CPUs without the registration mutex.
  * @boot_static:	Unpublished boot threads may retain this descriptor across
  *			the first SMT hotplug writer drop. The descriptor, mask,
  *			per-CPU storage and callbacks have permanent built-in
@@ -50,6 +52,7 @@ struct smp_hotplug_thread {
 	void				(*unpark)(unsigned int cpu);
 	bool				selfparking;
 	bool				helper_create;
+	bool				parallel_create;
 	bool				boot_static;
 	const char			*thread_comm;
 	const struct cpumask		*cpumask;

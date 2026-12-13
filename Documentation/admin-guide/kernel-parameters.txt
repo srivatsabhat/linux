@@ -1073,6 +1073,19 @@ Kernel parameters
 			STARTING prefixes and independent ONLINE callbacks across
 			targets, coalescing mask-wide updates. Default: disabled.
 
+	cpuhp.bulk_prepare=	[X86-64,EARLY] With admitted cpuhp.early_prepare=1,
+			reserve fork backing objects in bulk, share a snapshot of
+			permanent smpboot roles and attach each target's first
+			normal and high-priority workers together. A ready CPU
+			does not wait for a batch. If the role catalogue changes
+			across the SMT update, close the episode without issuing
+			further kicks. Ordinary hotplug is unchanged. Default: off.
+
+	cpuhp.bulk_fork_fault_cpu=	[X86-64,EARLY,DEBUG] With CONFIG_PROVE_LOCKING
+			and bulk preparation, fail one tagged fork for this target
+			after it acquires a task object. Exercise the normal fork
+			unwind and later ordinary CPU hotplug. Default: disabled.
+
 	cpuhp.ctrlprep=	[X86-64,EARLY] With cpuhp.onekick=1 and stageflow off,
 			let a fully online helper run the audited control-side
 			PREPARE callbacks for its assigned offline target. The
