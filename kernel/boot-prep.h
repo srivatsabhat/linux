@@ -22,6 +22,12 @@ struct boot_idle_wait {
 	int creator;
 };
 
+struct boot_softirq {
+	unsigned int slot;
+	int actor_cpu, actor_pid, child_pid, child_cpu, child_ppid, error;
+	bool published, unparked;
+};
+
 struct boot_prep_assets {
 	struct list_head threads;
 	struct list_head buffers;
@@ -30,6 +36,7 @@ struct boot_prep_assets {
 	unsigned int nthreads, nbuffers, nworkers, ncsd;
 	unsigned int nhandoff_threads, nhandoff_workers, nmiss_threads, nmiss_workers;
 	const struct smpboot_catalogue *catalogue;
+	struct boot_softirq *softirq;
 	struct boot_role_wait *role_waits;
 	unsigned int nr_smp_roles;
 	unsigned int catalogue_preps, catalogue_installs, installed_threads;
@@ -46,11 +53,15 @@ void __init boot_role_begin(struct boot_role_wait *r, const char *name);
 void __init boot_role_end(struct boot_role_wait *r);
 bool __init boot_elastic_fork_enter(unsigned int cpu);
 void __init boot_elastic_fork_leave(unsigned int cpu);
+bool __init boot_softirq_fork_enter(unsigned int cpu, struct boot_softirq *r);
+void __init boot_softirq_fork_leave(unsigned int cpu);
 bool boot_kthread_elastic_mode(void);
 bool __init boot_kthprio_start(void);
 void __init boot_kthprio_focus(unsigned int cpu);
 void __init boot_kthprio_stop(void);
 struct boot_prep_assets *cpuhp_boot_assets(unsigned int cpu);
+struct boot_prep_assets *cpuhp_target_softirq_assets(unsigned int cpu);
+bool cpuhp_target_softirq_actor(unsigned int cpu, const struct boot_softirq *r);
 bool cpuhp_boot_wd_guard(unsigned int cpu);
 void __init workqueue_boot_cohort_unadmit(unsigned int cpu);
 int __init smpboot_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a);

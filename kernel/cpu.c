@@ -30,6 +30,7 @@
 #include <linux/llist.h>
 #include <linux/tick.h>
 #include <linux/irq.h>
+#include <linux/interrupt.h>
 #include <linux/nmi.h>
 #include <linux/smpboot.h>
 #include <linux/relay.h>
@@ -2688,6 +2689,7 @@ static bool bulk_prepare_requested __initdata;
 static bool bulk_prepare_declined __initdata;
 static bool numa_seed_requested __initdata;
 static bool target_times_requested __initdata;
+static bool target_softirq_requested __initdata;
 static enum x86_cache_mode cpuinfo_split_mode __initdata;
 
 static void __init owner_early_decline(const char *why)
@@ -2831,6 +2833,12 @@ static int __init parse_target_times(char *arg)
 	return arg ? kstrtobool(arg, &target_times_requested) : -EINVAL;
 }
 early_param("cpuhp.target_times", parse_target_times);
+
+static int __init parse_target_softirq(char *arg)
+{
+	return arg ? kstrtobool(arg, &target_softirq_requested) : -EINVAL;
+}
+early_param("cpuhp.target_softirq", parse_target_softirq);
 
 static int __init parse_cpuinfo_split(char *arg)
 {
@@ -3066,6 +3074,7 @@ struct boot_owner_target {
 	unsigned int cpu, shard, parent, owner, failure;
 	int idle_error, result;
 	enum boot_owner_prepare_state prepare; /* target shard lock until drain */
+	struct boot_softirq softirq;
 	bool eligible, claimed, full, pre_failed, ap_failed, undone;
 	bool idle_ready, idle_queued, idle_last, listed, planned;
 	bool kicked, dropped, cancelled;
@@ -3106,6 +3115,7 @@ struct boot_target_times {
 	struct boot_idle_wait idle_work;
 	struct boot_ap_cost ap;
 	struct x86_cache_receipt cache;
+	struct boot_softirq softirq;
 	const char *status;
 	int node, parent, builder, preparer, sender, idle_issuer;
 	bool smt_seed, node_seed;
@@ -3144,6 +3154,41 @@ struct boot_owner {
 static bool owner_early_target(struct boot_owner *b, struct boot_owner_target *t)
 {
 	return b->early_prepare && t->cpu != b->seed_cpu;
+}
+
+struct boot_prep_assets *cpuhp_target_softirq_assets(unsigned int cpu)
+{
+	struct onekick_run *run;
+	struct boot_prep_assets *a;
+
+	/* Only the live AP's startup callback can borrow its stage after PREPARE. */
+	if (!cpuhp_in_onekick(cpu))
+		return NULL;
+	run = READ_ONCE(one_run);
+	if (!run || !run->owner)
+		return NULL;
+	a = &run->owner->ctx->stages[cpu].assets;
+	return a->softirq ? a : NULL;
+}
+
+bool cpuhp_target_softirq_actor(unsigned int cpu, const struct boot_softirq *r)
+{
+	struct cpuhp_cpu_state *st;
+	struct boot_prep_assets *a;
+
+	if (system_state != SYSTEM_SCHEDULING || cpu >= nr_cpu_ids ||
+	    cpu != raw_smp_processor_id() || !cpu_online(cpu) || cpu_active(cpu) ||
+	    cpu_dying(cpu) || in_interrupt() || irqs_disabled() || in_atomic())
+		return false;
+	st = per_cpu_ptr(&cpuhp_state, cpu);
+	a = cpuhp_target_softirq_assets(cpu);
+	return a && a->softirq == r && r->slot && current == st->thread &&
+		(current->flags & PF_NO_SETAFFINITY) && kthread_is_per_cpu(current) &&
+		current->cpus_ptr == &current->cpus_mask && !current->user_cpus_ptr &&
+		!current->migration_disabled && cpumask_equal(current->cpus_ptr, cpumask_of(cpu)) &&
+		st->cohort && st->bringup && !st->rollback && !st->single &&
+		st->state == CPUHP_AP_SMPBOOT_THREADS && st->target == CPUHP_ONLINE &&
+		!cpumask_test_cpu(cpu, &one_run->full);
 }
 
 static void owner_ahead_wake(struct boot_owner *b)
@@ -5431,6 +5476,7 @@ static void __init owner_stage_init(struct boot_owner_worker *w, struct boot_own
 	s->assets.tag_kthreads = boot_kthread_creators_requested() || trace_cpuhp_kthread_enabled();
 	s->assets.audit_kthread_handoff = !!b->ahead;
 	s->assets.catalogue = b->catalogue;
+	s->assets.softirq = b->ahead ? b->ahead[t->cpu].assets.softirq : NULL;
 	if (b->times) {
 		if (!early)
 			b->times[t->cpu].formal_pick = smp_boot_stamp();
@@ -6529,6 +6575,23 @@ cache:
 		b->ctx->pub[cpu].cache = &b->caches[cpu];
 	}
 	WRITE_ONCE(x86_boot_cache_active, true);
+	if (target_softirq_requested && cpuinfo_split_mode == CACHE_SPLIT && cpuhp_boot_pipeline &&
+	    !numa_seed_requested && owner_shared_requested && x86_boot_native_cpuid() &&
+	    boot_cpu_data.x86_vendor == X86_VENDOR_AMD && boot_cpu_data.x86 >= 0x17 &&
+	    boot_cpu_has(X86_FEATURE_TOPOEXT) &&
+	    !IS_ENABLED(CONFIG_PREEMPT_RT) && !force_irqthreads() &&
+	    !IS_BUILTIN(CONFIG_RCU_TORTURE_TEST)) {
+		unsigned int slot = smpboot_softirq_slot(b->catalogue);
+
+		for_each_cpu(cpu, intended) {
+			struct boot_softirq *r = &b->targets[cpu].softirq;
+
+			if (slot && !per_cpu(ksoftirqd, cpu)) {
+				r->slot = slot;
+				b->ahead[cpu].assets.softirq = r;
+			}
+		}
+	}
 }
 
 static void *target_times_start(struct seq_file *m, loff_t *pos)
@@ -6580,7 +6643,6 @@ static void target_times_rcu_header(struct seq_file *m)
 		seq_printf(m, ",%s_begin_ns,%s_queued_ns,%s_picked_ns,%s_child_ns", w, w, w, w);
 		seq_printf(m, ",%s_returned_ns,%s_end_ns,%s_err", w, w, w);
 	}
-	seq_putc(m, '\n');
 }
 
 static void target_times_rcu(struct seq_file *m, const struct boot_rcu_cost *r)
@@ -6634,6 +6696,8 @@ static int target_times_show(struct seq_file *m, void *v)
 		seq_puts(m, "cache_ready,cache_accepted,cache_private_count,cache_guard_count,");
 		seq_puts(m, "cache_locked_count,cache_reused_count,cache_checked_count,cache_mismatch_count");
 		target_times_rcu_header(m);
+		seq_puts(m, ",softirq_selected,softirq_actor_cpu,softirq_actor_pid,softirq_child_pid,");
+		seq_puts(m, "softirq_child_cpu,softirq_child_ppid,softirq_published,softirq_unparked,softirq_error\n");
 		return 0;
 	}
 	if (!r->status)
@@ -6679,7 +6743,11 @@ static int target_times_show(struct seq_file *m, void *v)
 		   r->cache.accepted, r->cache.private_reads, r->cache.guard_reads,
 		   r->cache.locked_reads, r->cache.reused, r->cache.checked, r->cache.mismatches);
 	target_times_rcu(m, &r->ap.rcu);
-	seq_putc(m, '\n');
+	seq_printf(m, ",%u,%d,%d,%d,%d,%d,%u,%u,%d\n", !!r->softirq.slot,
+		   r->softirq.actor_pid ? r->softirq.actor_cpu : -1, r->softirq.actor_pid,
+		   r->softirq.child_pid, r->softirq.child_ppid ? r->softirq.child_cpu : -1,
+		   r->softirq.child_ppid, r->softirq.published, r->softirq.unparked,
+		   r->softirq.error);
 	return 0;
 }
 
@@ -6774,6 +6842,7 @@ static void __init owner_finish_bulk(struct boot_owner *b, const struct cpumask 
 	u64 private = 0, guards = 0, locked = 0, reused = 0, checked = 0;
 	unsigned int preps = 0, installs = 0, threads = 0, groups = 0, workers = 0, scalar = 0;
 	unsigned int priority_claims = 0, seed_full = 0;
+	unsigned int selected = 0, forks = 0, published = 0, unparked = 0, failed = 0;
 	unsigned int cpu, main = 0;
 	bool valid = true;
 
@@ -6783,6 +6852,11 @@ static void __init owner_finish_bulk(struct boot_owner *b, const struct cpumask 
 		struct boot_prep_assets *a = &b->ctx->stages[cpu].assets;
 		struct boot_owner_shard *s = &b->shards[t->shard];
 
+		selected += !!t->softirq.slot;
+		forks += t->softirq.child_pid > 0;
+		published += t->softirq.published;
+		unparked += t->softirq.unparked;
+		failed += !!t->softirq.error;
 		if (s->node_seed == t) {
 			priority_claims += s->seed_prioritized;
 			seed_full += t->full;
@@ -6792,6 +6866,7 @@ static void __init owner_finish_bulk(struct boot_owner *b, const struct cpumask 
 
 			if (cache)
 				r->cache = *cache;
+			r->softirq = t->softirq;
 			r->node = t->shard;
 			WRITE_ONCE(per_cpu(cpuhp_state, cpu).boot_cost, NULL);
 			boot_idle_get_wait(cpu, &r->idle_work);
@@ -6848,6 +6923,10 @@ static void __init owner_finish_bulk(struct boot_owner *b, const struct cpumask 
 	if (valid)
 		bulk_wave.targets = main;
 	WRITE_ONCE(x86_boot_cache_active, false);
+	if (target_softirq_requested)
+		pr_info("CPUHP target softirq: version=1 selected=%u self_forks=%u published=%u unparked=%u fallback=%u failed=%u\n",
+			selected, forks, published, unparked, cpumask_weight(intended) - selected,
+			failed);
 	if (cpuinfo_split_mode)
 		pr_info("CPUHP CPU-info split: version=1 mode=%u targets=%u ready=%u accepted=%u fallback=%u private_reads=%llu guard_reads=%llu locked_reads=%llu reused=%llu checked=%llu mismatches=%u\n",
 			cpuinfo_split_mode, entered, ready, accepted, fallback, private, guards,

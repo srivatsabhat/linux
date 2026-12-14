@@ -1108,6 +1108,35 @@ Kernel parameters
 			locked guard reads, locked original-site reads and reads
 			replaced; verified reads are not replacements.
 
+	cpuhp.target_softirq=	[X86-64,EARLY] With admitted bulk/elastic fast setup,
+			shared owners, native AMD CPU-info split=1, pipeline and
+			NUMA seeding off, fork ksoftirqd/N in the bound cpuhp/N
+			thread at the first SMPBOOT_THREADS callback, between
+			ONLINE_IDLE and activation. Not for RT, forced IRQ threads
+			or built-in RCU torture. Default: 0. No effect on runtime
+			hotplug or other roles. Failure precedes the first ordinary
+			unpark and aborts this target; ordinary retry is unchanged.
+
+			When requested in a bulk episode, "CPUHP target softirq:"
+			reports version=1, selected, self_forks (positive clone
+			returns in the validated target parent), published,
+			unparked, fallback (not selected in this episode), and
+			failed (target role errors, not downstream CPUHP failures).
+			An unlaunched selected CPU has no fork. On a clean boot
+			with the stock three smpboot roles and A secondary CPUs,
+			pre-kick installed/ahead/handed-off threads are 2*A
+			instead of 3*A. Workers stay 2*A; bulk idle=A,
+			typed=direct=submitted=completed=5*A. A target fork counts
+			as remote from the boot CPU. With target_times, the
+			existing ksoftirqd role row moves into the AP interval;
+			target rows append the actor CPU/PID, new PID, initial
+			trampoline CPU and PPID, publication, unpark and error.
+
+	cpuhp.target_softirq_fault_cpu=	[X86-64,EARLY,DEBUG] With
+			CONFIG_PROVE_LOCKING, fail the selected target softirq
+			fork once after obtaining its bulk task object. Uses
+			the usual fork unwind. Default: disabled.
+
 	cpuhp.target_times=	[X86-64,EARLY] With admitted cpuhp.bulk_prepare=1,
 			DEBUG_FS and a working cpuhp.smp_clock, retain per-target
 			boot milestones. After boot, read cpuhp_target_times in

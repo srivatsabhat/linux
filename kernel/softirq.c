@@ -32,6 +32,8 @@
 
 #include <asm/softirq_stack.h>
 
+#include "smpboot.h"
+
 #define CREATE_TRACE_POINTS
 #include <trace/events/irq.h>
 
@@ -1136,7 +1138,7 @@ static int takeover_tasklets(unsigned int cpu)
 #define takeover_tasklets	NULL
 #endif /* CONFIG_HOTPLUG_CPU */
 
-static struct smp_hotplug_thread softirq_threads = {
+struct smp_hotplug_thread softirq_threads = {
 	.store			= &ksoftirqd,
 	.thread_should_run	= ksoftirqd_should_run,
 	.thread_fn		= run_ksoftirqd,

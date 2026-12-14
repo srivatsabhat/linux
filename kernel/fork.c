@@ -202,6 +202,7 @@ struct boot_bulk_request {
 	bool idle;
 	struct boot_bulk_epoch *epoch;
 	struct boot_role_wait *wait;
+	const struct cpumask *child_affinity;
 };
 
 #ifdef HAVE_BOOT_BULK_FORK
@@ -234,6 +235,7 @@ struct boot_bulk_epoch {
 
 static struct boot_bulk_epoch *boot_bulk_epoch __read_mostly;
 static unsigned int boot_bulk_fault_cpu __ro_after_init = UINT_MAX;
+static unsigned int boot_softirq_fault_cpu __ro_after_init = UINT_MAX;
 
 #ifdef CONFIG_PROVE_LOCKING
 static int __init boot_bulk_fault_setup(char *arg)
@@ -241,6 +243,12 @@ static int __init boot_bulk_fault_setup(char *arg)
 	return arg ? kstrtouint(arg, 0, &boot_bulk_fault_cpu) : -EINVAL;
 }
 early_param("cpuhp.bulk_fork_fault_cpu", boot_bulk_fault_setup);
+
+static int __init boot_softirq_fault_setup(char *arg)
+{
+	return arg ? kstrtouint(arg, 0, &boot_softirq_fault_cpu) : -EINVAL;
+}
+early_param("cpuhp.target_softirq_fault_cpu", boot_softirq_fault_setup);
 #endif
 
 static void __init boot_bulk_report(int ret, unsigned int targets, unsigned int nodes,
@@ -481,7 +489,8 @@ miss:
 static bool boot_bulk_fault(struct boot_bulk_request *req)
 {
 	return IS_ENABLED(CONFIG_PROVE_LOCKING) && req && req->epoch &&
-		req->cpu == boot_bulk_fault_cpu &&
+		(req->cpu == boot_bulk_fault_cpu ||
+		 (req->child_affinity && req->cpu == boot_softirq_fault_cpu)) &&
 		atomic_cmpxchg_relaxed(&req->epoch->fault, 0, 1) == 0;
 }
 
@@ -2764,7 +2773,7 @@ static __latent_entropy struct task_struct *copy_process_internal(
 	 * cgroup specific, it unconditionally needs to place the task on a
 	 * runqueue.
 	 */
-	retval = sched_cgroup_fork(p, args);
+	retval = sched_cgroup_fork(p, args, bulk ? bulk->child_affinity : NULL);
 	if (retval)
 		goto bad_fork_cancel_cgroup;
 
@@ -3291,6 +3300,15 @@ pid_t kernel_thread_boot(int (*fn)(void *), void *arg, const char *name,
 			 unsigned long flags, unsigned int cpu, struct boot_role_wait *wait)
 {
 	struct boot_bulk_request bulk = { .cpu = cpu, .wait = wait };
+
+	return kernel_thread_internal(fn, arg, name, flags, &bulk);
+}
+
+pid_t kernel_thread_boot_softirq(int (*fn)(void *), void *arg, const char *name,
+				 unsigned long flags, unsigned int cpu, struct boot_role_wait *wait,
+				 const struct cpumask *affinity)
+{
+	struct boot_bulk_request bulk = { .cpu = cpu, .wait = wait, .child_affinity = affinity };
 
 	return kernel_thread_internal(fn, arg, name, flags, &bulk);
 }

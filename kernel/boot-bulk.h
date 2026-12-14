@@ -19,6 +19,9 @@ bool boot_bulk_fork_target(unsigned int cpu);
 struct task_struct * __init boot_bulk_fork_idle(int cpu);
 pid_t kernel_thread_boot(int (*fn)(void *), void *arg, const char *name,
 			 unsigned long flags, unsigned int cpu, struct boot_role_wait *wait);
+pid_t kernel_thread_boot_softirq(int (*fn)(void *), void *arg, const char *name,
+				 unsigned long flags, unsigned int cpu, struct boot_role_wait *wait,
+				 const struct cpumask *affinity);
 void boot_bulk_fork_direct_count(unsigned int count);
 #else
 static inline int boot_bulk_fork_begin(const struct cpumask *intended)

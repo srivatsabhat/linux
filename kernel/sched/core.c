@@ -4894,15 +4894,35 @@ int sched_fork(u64 clone_flags, struct task_struct *p)
 	return 0;
 }
 
-int sched_cgroup_fork(struct task_struct *p, struct kernel_clone_args *kargs)
+int sched_cgroup_fork(struct task_struct *p, struct kernel_clone_args *kargs,
+		      const struct cpumask *boot_affinity)
 {
 	unsigned long flags;
+	int cpu;
 
 	/*
 	 * Because we're not yet on the pid-hash, p->pi_lock isn't strictly
 	 * required yet, but lockdep gets upset if rules are violated.
 	 */
 	raw_spin_lock_irqsave(&p->pi_lock, flags);
+	cpu = smp_processor_id();
+#ifdef CONFIG_SMP
+	if (unlikely(boot_affinity)) {
+		/*
+		 * The first-boot ksoftirqd constructor is on an online but
+		 * inactive AP. Don't inherit its singleton mask or start the
+		 * unbound kthread trampoline on that AP. Both the daemon mask
+		 * and the active CPUs are pinned against removal by the writer.
+		 */
+		cpu = cpumask_any_and_distribute(boot_affinity, cpu_active_mask);
+		if (cpu >= nr_cpu_ids) {
+			raw_spin_unlock_irqrestore(&p->pi_lock, flags);
+			return -ENODEV;
+		}
+		cpumask_copy(&p->cpus_mask, boot_affinity);
+		p->nr_cpus_allowed = cpumask_weight(boot_affinity);
+	}
+#endif
 #ifdef CONFIG_CGROUP_SCHED
 	if (1) {
 		struct task_group *tg;
@@ -4916,7 +4936,7 @@ int sched_cgroup_fork(struct task_struct *p, struct kernel_clone_args *kargs)
 	 * We're setting the CPU for the first time, we don't migrate,
 	 * so use __set_task_cpu().
 	 */
-	__set_task_cpu(p, smp_processor_id());
+	__set_task_cpu(p, cpu);
 	if (p->sched_class->task_fork)
 		p->sched_class->task_fork(p);
 	raw_spin_unlock_irqrestore(&p->pi_lock, flags);

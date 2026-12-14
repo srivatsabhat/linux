@@ -7,6 +7,8 @@
 #include "boot-prep.h"
 
 struct task_struct;
+struct smp_hotplug_thread;
+extern struct smp_hotplug_thread softirq_threads;
 
 #ifdef CONFIG_GENERIC_SMP_IDLE_THREAD
 struct task_struct *idle_thread_get(unsigned int cpu);
@@ -63,6 +65,8 @@ int __init boot_owner_idle_prepare(unsigned int cpu);
 bool __init smpboot_ctrlprep_supported(void);
 #ifdef HAVE_CPUHP_BOOT_PREFETCH
 bool __init smpboot_elastic_catalogue_ok(void);
+unsigned int __init smpboot_softirq_slot(const struct smpboot_catalogue *c);
+bool smpboot_is_softirq_request(int (*fn)(void *), void *data, unsigned int cpu);
 unsigned long __init smpboot_elastic_generation(void);
 #else
 static inline bool smpboot_elastic_catalogue_ok(void) { return false; }

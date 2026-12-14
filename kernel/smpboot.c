@@ -816,6 +816,16 @@ unsigned long __init smpboot_elastic_generation(void)
 	return smpboot_catalogue_generation;
 }
 
+unsigned int __init smpboot_softirq_slot(const struct smpboot_catalogue *c)
+{
+	unsigned int i;
+
+	for (i = 0; i < c->count; i++)
+		if (c->roles[i] == &softirq_threads)
+			return i + 1;
+	return 0;
+}
+
 struct smpboot_catalogue *__init smpboot_snapshot_catalogue(unsigned int *roles)
 {
 	struct smpboot_catalogue *c;
@@ -960,6 +970,15 @@ static void smpboot_stop_unpublished(struct task_struct *tsk)
 		kfree(td);
 }
 
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+bool smpboot_is_softirq_request(int (*fn)(void *), void *data, unsigned int cpu)
+{
+	struct smpboot_thread_data *td = data;
+
+	return fn == smpboot_thread_fn && td && td->cpu == cpu && td->ht == &softirq_threads;
+}
+#endif
+
 static struct task_struct *
 smpboot_alloc_thread(struct smp_hotplug_thread *ht, unsigned int cpu,
 		     const struct boot_kthread_key *key)
@@ -1020,11 +1039,14 @@ static int __init smpboot_prefetch_catalogue(unsigned int cpu, struct boot_prep_
 
 		if (!cpumask_test_cpu(cpu, ht->cpumask) || *per_cpu_ptr(ht->store, cpu))
 			continue;
+		key.slot++;
+		if (a->softirq && ht == &softirq_threads)
+			continue;
 		p = kmalloc_node(sizeof(*p), GFP_KERNEL, cpu_to_node(cpu));
 		if (!p)
 			return -ENOMEM;
 		p->ht = ht;
-		p->slot = ++key.slot;
+		p->slot = key.slot;
 		key.wait = a->role_waits ? &a->role_waits[i] : NULL;
 		boot_role_begin(key.wait, ht->thread_comm);
 		p->tsk = smpboot_alloc_thread(ht, cpu, &key);
@@ -1175,6 +1197,8 @@ int smpboot_create_threads(unsigned int cpu)
 		/* One preparer owns this target. Only parallel-safe hooks were admitted. */
 		a->catalogue_installs++;
 		for (i = 0; i < c->count; i++) {
+			if (a->softirq && c->roles[i] == &softirq_threads)
+				continue;
 			ret = __smpboot_create_thread(c->roles[i], cpu, a);
 			if (ret)
 				break;
@@ -1203,15 +1227,70 @@ static void smpboot_unpark_thread(struct smp_hotplug_thread *ht, unsigned int cp
 		kthread_unpark(tsk);
 }
 
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+/* The boot writer pins the catalogue; the new child needs no registry mutex. */
+static int __ref smpboot_install_softirq(struct boot_prep_assets *a, unsigned int cpu)
+{
+	struct boot_softirq *r = a->softirq;
+	struct boot_kthread_key key = {
+		.kind = BKT_TARGET_SOFTIRQ, .target = cpu, .slot = r->slot, .softirq = r,
+		.wait = a->role_waits ? &a->role_waits[r->slot - 1] : NULL,
+	};
+	struct task_struct **store = per_cpu_ptr(softirq_threads.store, cpu);
+	struct task_struct *tsk;
+
+	if (*store || !boot_softirq_fork_enter(cpu, r))
+		return -EPERM;
+	boot_role_begin(key.wait, softirq_threads.thread_comm);
+	tsk = smpboot_alloc_thread(&softirq_threads, cpu, &key);
+	boot_role_end(key.wait);
+	boot_softirq_fork_leave(cpu);
+	if (IS_ERR(tsk))
+		return PTR_ERR(tsk);
+	if (task_pid_nr(tsk) != r->child_pid || !kthread_is_per_cpu(tsk) ||
+	    !cpumask_equal(tsk->cpus_ptr, cpumask_of(cpu))) {
+		smpboot_stop_unpublished(tsk);
+		return -EXDEV;
+	}
+	/*
+	 * Non-RT IRQ exit runs pending work inline; a process-context raise
+	 * may have found NULL, just as a wake of the original parked task did
+	 * nothing. Unpark below always wakes the initialized local thread;
+	 * its first should_run() tests the live pending bits before sleeping.
+	 */
+	smp_store_release(store, tsk);
+	r->published = true;
+	return 0;
+}
+#endif
+
 int smpboot_unpark_threads(unsigned int cpu)
 {
 	struct smp_hotplug_thread *cur;
 	bool grouped = cpuhp_in_boot_cohort(cpu);
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+	struct boot_prep_assets *a = grouped ? cpuhp_target_softirq_assets(cpu) : NULL;
+
+	if (unlikely(a)) {
+		int ret = smpboot_install_softirq(a, cpu);
+
+		/* Do not unpark any role until all roles exist. */
+		if (ret) {
+			a->softirq->error = ret;
+			return ret;
+		}
+	}
+#endif
 
 	if (!grouped)
 		mutex_lock(&smpboot_threads_lock);
-	list_for_each_entry(cur, &hotplug_threads, list)
+	list_for_each_entry(cur, &hotplug_threads, list) {
 		smpboot_unpark_thread(cur, cpu);
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+		if (unlikely(a) && cur == &softirq_threads)
+			a->softirq->unparked = true;
+#endif
+	}
 	if (!grouped)
 		mutex_unlock(&smpboot_threads_lock);
 	return 0;

@@ -37,6 +37,7 @@
 #include "boot-kthread.h"
 #include "boot-prep.h"
 #include "boot-rcu.h"
+#include "smpboot.h"
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/boot_kthread_creators.h>
@@ -207,6 +208,7 @@ enum KTHREAD_BITS {
 	KTHREAD_SHOULD_PARK,
 	KTHREAD_BOOT_CREATOR,
 	KTHREAD_BOOT_ELASTIC,
+	KTHREAD_BOOT_SOFTIRQ,
 };
 
 static inline struct kthread *to_kthread(struct task_struct *k)
@@ -421,14 +423,13 @@ static int boot_creator_child_context(struct boot_kthread_creator *creator, int 
 	return ret;
 }
 
-/* Only an enlisted, bound cpuhp/N thread may fork its own target's roles. */
-bool __init boot_elastic_fork_enter(unsigned int cpu)
+static bool __init boot_actor_enter(unsigned int cpu, enum KTHREAD_BITS bit)
 {
 	struct boot_kthread_pool *pool = READ_ONCE(boot_creators);
 	struct boot_kthread_creator *c;
 
 	if (WARN_ON_ONCE(!pool || !boot_creators_auto || cpu != raw_smp_processor_id() ||
-			 cpu >= nr_cpu_ids || !cpu_active(cpu) ||
+			 cpu >= nr_cpu_ids || (bit == KTHREAD_BOOT_ELASTIC && !cpu_active(cpu)) ||
 			 !kthread_is_per_cpu(current) ||
 			 !cpumask_equal(current->cpus_ptr, cpumask_of(cpu)) ||
 			 !boot_creator_context_ok(true))) {
@@ -459,17 +460,38 @@ bool __init boot_elastic_fork_enter(unsigned int cpu)
 #ifdef CONFIG_NUMA
 	c->saved_fork_node = current->pref_node_fork;
 #endif
-	set_bit(KTHREAD_BOOT_ELASTIC, &to_kthread(current)->flags);
+	set_bit(bit, &to_kthread(current)->flags);
 	return true;
 }
 
-void __init boot_elastic_fork_leave(unsigned int cpu)
+static void __init boot_actor_leave(unsigned int cpu, enum KTHREAD_BITS bit)
 {
-	clear_bit(KTHREAD_BOOT_ELASTIC, &to_kthread(current)->flags);
+	clear_bit(bit, &to_kthread(current)->flags);
 #ifdef CONFIG_NUMA
 	current->pref_node_fork = boot_creators->creators[cpu].saved_fork_node;
 #endif
 	cgroup_kthread_ready();
+}
+
+bool __init boot_elastic_fork_enter(unsigned int cpu)
+{
+	return boot_actor_enter(cpu, KTHREAD_BOOT_ELASTIC);
+}
+
+void __init boot_elastic_fork_leave(unsigned int cpu)
+{
+	boot_actor_leave(cpu, KTHREAD_BOOT_ELASTIC);
+}
+
+bool __init boot_softirq_fork_enter(unsigned int cpu, struct boot_softirq *r)
+{
+	return cpuhp_target_softirq_actor(cpu, r) && boot_bulk_fork_target(cpu) &&
+		boot_actor_enter(cpu, KTHREAD_BOOT_SOFTIRQ);
+}
+
+void __init boot_softirq_fork_leave(unsigned int cpu)
+{
+	boot_actor_leave(cpu, KTHREAD_BOOT_SOFTIRQ);
 }
 
 static void boot_creator_request_done(struct kthread_create_info *create,
@@ -507,6 +529,20 @@ static void boot_creator_request_done(struct kthread_create_info *create,
 	boot_creator_drained(pool);
 }
 
+static bool boot_softirq_child_ok(struct kthread_create_info *create)
+{
+	struct boot_softirq *r = create->boot_key.softirq;
+	const struct cpumask *mask = create->creator->pool->child_affinity;
+	bool valid;
+
+	/* Observe the initial context, before either restore or target bind. */
+	r->child_cpu = get_cpu();
+	valid = cpu_active(r->child_cpu) && cpumask_equal(current->cpus_ptr, mask);
+	put_cpu();
+	r->child_ppid = task_ppid_nr(current);
+	return valid;
+}
+
 static int boot_creator_child_setup(struct kthread_create_info *create)
 {
 	int ret;
@@ -516,7 +552,10 @@ static int boot_creator_child_setup(struct kthread_create_info *create)
 	trace_boot_kthread_request(&create->creator_trace, BCR_CHILD,
 				   task_pid_nr(current), task_ppid_nr(current),
 				   to_kthread(current)->node, false, 0);
-	ret = boot_creator_child_context(create->creator, create->node);
+	if (create->boot_key.kind == BKT_TARGET_SOFTIRQ && !boot_softirq_child_ok(create))
+		ret = -EXDEV;
+	else
+		ret = boot_creator_child_context(create->creator, create->node);
 	trace_boot_kthread_request(&create->creator_trace, BCR_READY,
 				   task_pid_nr(current), task_ppid_nr(current),
 				   to_kthread(current)->node, !ret, ret);
@@ -578,16 +617,25 @@ static bool boot_creator_fork_direct(struct kthread_create_info *create)
 	struct boot_kthread_pool *pool;
 	struct boot_kthread_creator *creator;
 	struct kthread *kt;
+	bool self = key->kind == BKT_TARGET_SOFTIRQ;
 	unsigned int cpu;
 
-	if (!boot_creators_auto || !boot_bulk_fork_active() || !boot_creator_key_valid(key))
+	if (!boot_creators_auto || !boot_bulk_fork_active())
 		return false;
 	kt = tsk_is_kthread(current);
-	if (!kt || !test_bit(KTHREAD_BOOT_ELASTIC, &kt->flags) ||
-	    !boot_bulk_fork_target(key->target))
+	if (!kt || !boot_bulk_fork_target(key->target))
 		return false;
+	if (self) {
+		if (!test_bit(KTHREAD_BOOT_SOFTIRQ, &kt->flags) || !key->softirq ||
+		    !cpuhp_target_softirq_actor(key->target, key->softirq) ||
+		    key->slot != key->softirq->slot ||
+		    !smpboot_is_softirq_request(create->threadfn, create->data, key->target))
+			return false;
+	} else if (!test_bit(KTHREAD_BOOT_ELASTIC, &kt->flags) || !boot_creator_key_valid(key)) {
+		return false;
+	}
 
-	/* Enlisted FULL actors are pinned; the coordinator joins them before close. */
+	/* Both kinds of actor are pinned; the coordinator joins them before close. */
 	pool = READ_ONCE(boot_creators);
 	if (WARN_ON_ONCE(!pool))
 		return false;
@@ -1670,7 +1718,8 @@ int tsk_fork_get_node(struct task_struct *tsk)
 	struct kthread *kt = tsk_is_kthread(tsk);
 
 	if (tsk == kthreadd_task || (kt && (test_bit(KTHREAD_BOOT_CREATOR, &kt->flags) ||
-					   test_bit(KTHREAD_BOOT_ELASTIC, &kt->flags))))
+					   test_bit(KTHREAD_BOOT_ELASTIC, &kt->flags) ||
+					   test_bit(KTHREAD_BOOT_SOFTIRQ, &kt->flags))))
 		return tsk->pref_node_fork;
 #endif
 	return NUMA_NO_NODE;
@@ -1697,7 +1746,21 @@ static void create_kthread(struct kthread_create_info *create)
 	if (key.wait)
 		key.wait->clone_begin = boot_wait_clock();
 #ifdef HAVE_BOOT_BULK_FORK
-	if (create->bulk_direct)
+	if (key.kind == BKT_TARGET_SOFTIRQ) {
+		struct boot_softirq *r = key.softirq;
+
+		/* Fail closed in the actual fork parent, never on a submitter's word. */
+		pid = -EPERM;
+		if (create->bulk_direct && creator && cpuhp_target_softirq_actor(key.target, r) &&
+		    current == create->creator->task && boot_creator_context_ok(true)) {
+			r->actor_cpu = raw_smp_processor_id();
+			r->actor_pid = task_pid_nr(current);
+			pid = kernel_thread_boot_softirq(kthread, create, create->full_name,
+							 flags, key.target, key.wait,
+							 create->creator->pool->child_affinity);
+			r->child_pid = max(pid, 0);
+		}
+	} else if (create->bulk_direct)
 		pid = kernel_thread_boot(kthread, create, create->full_name, flags,
 					 key.target, key.wait);
 	else
@@ -1747,6 +1810,12 @@ struct task_struct *__kthread_create_on_node(int (*threadfn)(void *data),
 
 	if (key && boot_creator_fork_direct(create))
 		goto wait;
+	/* A self request can never degrade into a successful kthreadd enqueue. */
+	if (key && key->kind == BKT_TARGET_SOFTIRQ) {
+		task = ERR_PTR(-EPERM);
+		kfree(create->full_name);
+		goto free_create;
+	}
 
 	spin_lock(&kthread_create_lock);
 	task = boot_creator_enqueue(create, &inline_create);
