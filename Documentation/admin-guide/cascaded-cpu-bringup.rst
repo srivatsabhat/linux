@@ -12,9 +12,10 @@ lets online CPUs create the needed boot kthreads, and groups acknowledgements
 for delayed x86 cache setup. It does not skip cache callbacks or change
 ordinary runtime CPU hotplug.
 
-Of the four checkpoints on this branch, C has the lowest median
-``smp_init()`` time on the reference guest. D is the follow-on experiment,
-not a recommended upgrade for boot latency.
+The branch retains the original A--D checkpoints. The fastest measured
+configuration on the reference guest is now the combined CPU-info split,
+direct expedited RCU worker creation and target-created ``ksoftirqd``
+described below. It is not the original checkpoint C or D.
 
 Where to try it
 ---------------
@@ -63,22 +64,38 @@ The kernel log decides whether the path ran. Do not spoof hardware or
 topology, bypass the checks, or weaken mitigation or microcode policy to
 get a run admitted.
 
-Build and boot the four checkpoints
------------------------------------
+Build and boot the checkpoints
+------------------------------
 
-Build these commits from ``prototype/cascaded-cpu-bring-up``. A and B use
-ordinary bring-up and have the same whole-``smp_init()`` timer; the
-uninstrumented v7.3 base tag does not print that measurement.
+For new A--E builds, use the branch IDs from ``prototype/cascaded-cpu-bring-up``.
+The historical IDs preserve the pre-rebase source references. F, CPU-info
+split and Combined retain their original source IDs for the later experiment.
+
+A and B use ordinary bring-up and have the same whole-``smp_init()`` timer;
+the uninstrumented v7.3 base tag does not print that measurement.
 
 * A (``2e8b187a1dcf``): baseline with the timer.
-* B (``390295c593da``): Saurabh Sengar's workqueue and per-CPU counter
+* B (``9f460828171f``): Saurabh Sengar's workqueue and per-CPU counter
   changes with the timer.
-* C (``3f4c9813799b``): combined owner bring-up, with eight boot kthread
-  creators, preparation ahead of demand, shared RCU setup and on-demand
-  idle-injection threads. The masked smpboot and idle-injection changes are
-  based on Daniel Lezcano's series; their effect was not measured separately.
-* D (``14e9103755b7``): elastic owner bring-up, with the ``auto`` creator
-  policy rather than a fixed pool.
+* C (``bd4ad16323dd``; historical ``f855055c7462``): combined owner bring-up,
+  with eight boot kthread creators, preparation ahead of demand, shared RCU
+  setup and on-demand idle-injection threads. The masked smpboot and
+  idle-injection changes are based on Daniel Lezcano's series; their effect
+  was not measured separately.
+* D (``6abf392b0dd0``; historical ``9f198663d4c4``): elastic owner bring-up,
+  with the ``auto`` creator policy rather than a fixed pool.
+* E (``1046dacb4bc1``; historical ``e7b59eab2252``): distributed idle
+  constructors, reduced preflight, and preparation/binding before permission
+  to kick.
+* F (``ffdc872ec0bc``): batched task-structure storage and grouped
+  publication of per-CPU roles. This is a prerequisite of the tested
+  combination, not a standalone timing win over E.
+* CPU-info split (``bcd3c0449e94``): cache identification reads on the
+  eligible AMD AP before the global CPU-info lock, with a live identity
+  guard and canonical fallback.
+* Combined (``fb97fc74b526``): contains both the target-local softirq
+  thread fork and the guarded direct RCU leaf-worker fork. Build this
+  one image for all four configurations below.
 
 Use a separate build directory for each checkpoint. For example, copy
 the same known-good kernel configuration to ``out/.config`` in each
@@ -121,6 +138,32 @@ For D use the C line, replacing only ``cpuhp.boot_creators=8`` with
 ``cpuhp.boot_creators=auto``. Leave other experimental selectors unset.
 Booting C or D with the selectors omitted is a same-image control, not
 the full C or D treatment and not the A or B checkpoint.
+
+Latest measured configuration
+-----------------------------
+
+For the combined kernel, the following is the complete additional option
+line used on the measured guest (not a replacement for its stock boot
+arguments)::
+
+    cpuhp.ready=prep cpuhp.discovery=both cpuhp.pipeline=1 cpuhp.combined=1 cpuhp.pubflow=1 cpuhp.smp_clock=hv-ref cpuhp.onekick=1 cpuhp.ctrlprep=1 cpuhp.stageflow=0 cpuhp.kthprio=0 idle_inject.on_demand=1 cpuhp.owner_launch=1 cpuhp.boot_creators=auto cpuhp.owner_shared=1 cpuhp.kthread_ahead=1 cpuhp.idle_helpers=1 cpuhp.owner_fast_setup=1 cpuhp.early_prepare=1 cpuhp.bulk_prepare=1 cpuhp.cpuinfo_split=1 cpuhp.rcu_exp_direct=1 cpuhp.target_softirq=1
+
+For the same-image base arm, omit the final two options. Add only
+``cpuhp.rcu_exp_direct=1`` for the RCU arm, only
+``cpuhp.target_softirq=1`` for the self arm, and both for the combined
+arm. Keep the CPU-info split enabled in all four. Keep NUMA seeding and
+per-target timing off. The experimental NUMA selector remains available
+for diagnosis; enabling it is not part of the winning configuration.
+
+Check ``CPUHP CPU-info split:`` for accepted targets and actual
+substitutions, ``CPUHP RCU exp direct:`` for real expedited worker forks
+and ready children, and ``CPUHP target softirq:`` for actual target
+forks, publications and unparks. On the combined reference boots these
+were 639 accepted APs, 39 ready RCU workers, and 639 target-created
+``ksoftirqd`` instances, without fallback or failure. The two workqueue
+workers are still prepared before kick. A target-created softirq thread
+reduces pre-kick smpboot handoffs from three to two per secondary; it
+does not reduce the total number of typed tasks created.
 
 Read and check each boot
 ------------------------
@@ -223,3 +266,24 @@ evidence, not comparable timing. One 128-vCPU D boot recorded 128 cache
 callbacks and closures and 635 completed boot forks across 11 CPUs.
 These observations do not establish constant-time bring-up, a full kexec
 speedup or performance on physical NUMA systems.
+
+In the newer 640-vCPU same-image experiment, each four-boot block ran
+every arm once; each arm occupied each position once over four blocks.
+All 16 clean boots reached FULL on all 639 APs. Arm medians in ms:
+
+============================ ========= ========= ========= =========
+Measurement                       Base       RCU      Self      Both
+============================ ========= ========= ========= =========
+Secondary printk window        93.1975   77.8140   82.9395   70.6935
+Secondary HV-ref               97.1498   81.9484   86.7786   75.3677
+Whole smp_init                148.4143  132.6734  137.1334  123.2173
+============================ ========= ========= ========= =========
+
+Both together beat each of the other arms in every block on all three
+endpoints. Against the older v7.3.0 checkpoint with Saurabh's three
+patches, the secondary printk median fell from 813.056 to 70.6935 ms
+(91.31%), whole ``smp_init()`` from 897.2228 to 123.2173 ms (86.27%),
+and incoming-kernel-to-``/init`` handoff from 3.808062 to 3.067633 s
+(19.44%). This last comparison uses five and four clean boots from
+separate campaigns on the same VM; it is not a paired comparison or a
+measurement of the outgoing kernel.
