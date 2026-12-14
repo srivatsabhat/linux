@@ -841,22 +841,46 @@ static void check_package_nodes(struct cpuinfo_x86 *c, struct cpuinfo_x86 *o)
 		WARN_ON_ONCE(topology_num_nodes_per_package() == 1);
 }
 
+static inline void account_package_core(int cpu, int peer, int threads)
+{
+	struct cpuinfo_x86 *c = &cpu_data(cpu);
+
+	if (threads == 1) {
+		/* Count each core once on the new CPU. */
+		if (cpumask_first(topology_sibling_cpumask(peer)) == peer)
+			c->booted_cores++;
+		/* The new core also belongs to every older package member. */
+		if (peer != cpu)
+			cpu_data(peer).booted_cores++;
+	} else if (peer != cpu && !c->booted_cores) {
+		c->booted_cores = cpu_data(peer).booted_cores;
+	}
+}
+
 struct boot_peer_index;
 #ifdef HAVE_X86_BOOT_DISCOVERY
 enum { DISC_ID = 1, DISC_MAPS = 2, DISC_CHECK = 4 };
 enum peer_key { PK_PKG, PK_DIE, PK_CORE, PK_CU, PK_LLC, PK_L2, PK_NR };
 
+struct peer_bulk_counts {
+	unsigned int targets, fast, singleton, rejected, guarded;
+	u64 local_sets, local_words, reverse;
+};
+
 #define PEER_BITS 6
 struct boot_peer_index {
 	struct rcu_head rcu;
-	bool invalid, verify;
+	bool invalid, verify, bulk;
 	unsigned int nr, indexed, mismatches;
 	u64 visits, full;
+	struct peer_bulk_counts counts;
 	cpumask_t seen, smt, sets[PK_NR][1 << PEER_BITS];
 };
 static struct boot_peer_index __rcu *boot_peers;
 static unsigned int requested_discovery __initdata;
 static unsigned int admitted_discovery __initdata;
+static bool peer_bulk_requested __initdata;
+static struct peer_bulk_counts peer_bulk_done __initdata;
 bool x86_boot_id_active __read_mostly;
 DEFINE_PER_CPU(struct x86_pub_target *, x86_pub_target);
 
@@ -920,6 +944,25 @@ static int __init parse_discovery(char *arg)
 	return 0;
 }
 early_param("cpuhp.discovery", parse_discovery);
+
+static int __init parse_peer_bulk(char *arg)
+{
+	return kstrtobool(arg, &peer_bulk_requested);
+}
+early_param("cpuhp.peer_bulk", parse_peer_bulk);
+
+static int __init report_peer_bulk(void)
+{
+	const struct peer_bulk_counts *n = &peer_bulk_done;
+
+	if (peer_bulk_requested)
+		pr_info("CPUHP peer bulk: version=1 targets=%u fast=%u fallback=%u singleton=%u rejected=%u guarded=%u local_sets=%llu local_words=%llu local_saved=%llu reverse=%llu\n",
+			n->targets, n->fast, n->singleton + n->rejected + n->guarded,
+			n->singleton, n->rejected, n->guarded, n->local_sets, n->local_words,
+			n->local_sets - n->local_words, n->reverse);
+	return 0;
+}
+late_initcall(report_peer_bulk);
 
 /* RCU is not watching yet: native CPUID and private stores only. */
 void noinstr x86_boot_capture_identity(atomic_t *sync, int alive)
@@ -1023,6 +1066,7 @@ void __init x86_boot_discovery_begin(void)
 			pr_info("CPUHP discovery: using ordinary maps\n");
 		} else {
 			d->verify = admitted_discovery & DISC_CHECK;
+			d->bulk = peer_bulk_requested;
 			for_each_cpu(cpu, cpu_sibling_setup_mask)
 				peer_add(d, cpu);
 			rcu_assign_pointer(boot_peers, d);
@@ -1070,6 +1114,8 @@ void __init x86_boot_discovery_end(void)
 	if (d) {
 		pr_info("CPUHP peer index: targets=%u visits=%llu full_visits=%llu invalid=%u mismatches=%u\n",
 			d->indexed, d->visits, d->full, d->invalid, d->mismatches);
+		if (d->bulk)
+			peer_bulk_done = d->counts;
 		kvfree_rcu(d, rcu);
 	}
 }
@@ -1133,11 +1179,75 @@ static const struct cpumask *index_peers(struct boot_peer_index *d, int cpu, boo
 	d->full += (4ULL + has_smt) * d->nr;
 	return pkg;
 }
+
+static bool bulk_link_package(struct boot_peer_index *d, const struct cpumask *pkg,
+			      int cpu, int threads)
+{
+	unsigned int i, rep, words = 0, sets = 0, reverse = 0;
+	struct cpumask *row = topology_core_cpumask(cpu);
+	struct x86_pub_target *p = raw_cpu_read(x86_pub_target);
+	struct peer_bulk_counts *n = &d->counts;
+	struct cpuinfo_x86 *c = &cpu_data(cpu);
+
+	n->targets++;
+	if (!pkg || d->invalid || !p || !p->onekick || p->cpu != cpu || !p->cache ||
+	    p->cache->count.mode != CACHE_SPLIT || !p->cache->count.accepted ||
+	    cpu_online(cpu) || cpumask_test_cpu(cpu, &cpus_booted_once_mask) ||
+	    !cpumask_empty(row)) {
+		n->guarded++;
+		return false;
+	}
+	lockdep_assert_held(&boot_cpuinfo_lock);
+	rep = cpumask_any_but(pkg, cpu);
+	if (rep >= nr_cpu_ids) {
+		n->singleton++;
+		return false;
+	}
+
+	/*
+	 * An older member's canonical row is independent of the hash index.
+	 * Prove exact membership before the first write. A mixed bucket, even
+	 * one whose first CPU is in the right package, must stay scalar.
+	 */
+	if (!match_pkg(c, &cpu_data(rep)) ||
+	    cpumask_test_cpu(cpu, topology_core_cpumask(rep)) ||
+	    !cpumask_or_equal(topology_core_cpumask(rep), cpumask_of(cpu), pkg)) {
+		n->rejected++;
+		return false;
+	}
+
+	for (i = 0; i < BITS_TO_LONGS(nr_cpu_ids); i++) {
+		unsigned long bits = cpumask_bits(pkg)[i];
+
+		if (bits) {
+			atomic_long_or(bits, (atomic_long_t *)&cpumask_bits(row)[i]);
+			words++;
+		}
+	}
+	for_each_cpu(i, pkg) {
+		check_package_nodes(c, &cpu_data(i));
+		sets++;
+		if (i != cpu) {
+			cpumask_set_cpu(cpu, topology_core_cpumask(i));
+			reverse++;
+		} else {
+			/* Both halves of link_mask() would set this local bit. */
+			sets++;
+		}
+		account_package_core(cpu, i, threads);
+	}
+	n->local_words += words;
+	n->local_sets += sets;
+	n->reverse += reverse;
+	n->fast++;
+	return true;
+}
 #else
 static inline const struct cpumask *index_peers(struct boot_peer_index *d, int cpu, bool smt)
 {
 	return NULL;
 }
+
 #endif
 
 static void set_sibling_map(int cpu, struct boot_peer_index *d)
@@ -1194,6 +1304,10 @@ count_threads:
 	 * This needs a separate iteration over the cpus because we rely on all
 	 * topology_sibling_cpumask links to be set-up.
 	 */
+#ifdef HAVE_X86_BOOT_DISCOVERY
+	if (d && d->bulk && bulk_link_package(d, pkg, cpu, threads))
+		return;
+#endif
 	for_each_cpu(i, pkg ? pkg : cpu_sibling_setup_mask) {
 		o = &cpu_data(i);
 
@@ -1201,26 +1315,7 @@ count_threads:
 			check_package_nodes(c, o);
 		if ((i == cpu) || (has_mp && match_pkg(c, o))) {
 			link_mask(topology_core_cpumask, cpu, i);
-
-			/*
-			 *  Does this new cpu bringup a new core?
-			 */
-			if (threads == 1) {
-				/*
-				 * for each core in package, increment
-				 * the booted_cores for this new cpu
-				 */
-				if (cpumask_first(
-				    topology_sibling_cpumask(i)) == i)
-					c->booted_cores++;
-				/*
-				 * increment the core count for all
-				 * the other cpus in this package
-				 */
-				if (i != cpu)
-					cpu_data(i).booted_cores++;
-			} else if (i != cpu && !c->booted_cores)
-				c->booted_cores = cpu_data(i).booted_cores;
+			account_package_core(cpu, i, threads);
 		}
 	}
 }

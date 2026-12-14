@@ -1050,6 +1050,29 @@ Kernel parameters
 			CPUID and full topology scans (not a speed mode).
 			Default: ordinary identification and whole-mask scans.
 
+	cpuhp.peer_bulk=	[X86-64,EARLY] With admitted AMD boot discovery maps
+			and an accepted cpuhp.cpuinfo_split=1 one-kick target,
+			batch the new AP's package (core_siblings) row. First
+			require that the indexed candidates equal an existing
+			same-package CPU's canonical row plus the fresh AP.
+			Only the new row gets an atomic OR per nonempty word;
+			older rows keep individual atomic bit sets. Die, cache,
+			SMT, node checks and booted core counts are unchanged.
+			A singleton, mixed bucket, invalidated index or reused
+			row keeps the scalar path. No runtime hotplug effect.
+			Default: off.
+
+			When requested, "CPUHP peer bulk:" version=1 counts
+			nontrivial package linking attempts within the boot
+			index (targets), completed bulk rows (fast), and scalar
+			fallbacks: singleton (no representative), rejected
+			(key/row mismatch), guarded (other admission failure).
+			No index means zero targets. local_sets counts omitted
+			local bit sets at verified links (two at self);
+			local_words counts executed word ORs; local_saved is
+			the difference. reverse counts actual sets on older
+			rows. Thus local_sets = reverse + 2 * fast.
+
 	cpuhp.finish_clock=	[X86-64,EARLY] Time full ONLINE transactions
 			only during admitted cpuhp.ready=prep bring-up. hv-ref
 			uses the Hyper-V partition reference counter (100 ns);
