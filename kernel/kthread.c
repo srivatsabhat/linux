@@ -15,6 +15,8 @@
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include <linux/kthread.h>
+#include <linux/cpu.h>
+#include <linux/cpuhotplug.h>
 #include <linux/completion.h>
 #include <linux/err.h>
 #include <linux/cgroup.h>
@@ -64,6 +66,7 @@ struct kthread_create_info
 	struct boot_creator_request_trace creator_trace;
 	bool supply_request;
 	bool bulk_direct;
+	bool rcu_direct;
 #ifdef HAVE_CPUHP_BOOT_PREFETCH
 	/* Request-owned until completion, including killable-wait cancellation. */
 	struct boot_fork_observation observed;
@@ -274,7 +277,9 @@ struct boot_kthread_pool {
 struct boot_creator_direct {
 	spinlock_t lock;
 	struct completion drained;
+	struct completion rcu_drained;
 	unsigned int submitted, inflight, failed, cancelled;
+	unsigned int rcu_inflight, rcu_forked, rcu_ready, rcu_failed, rcu_cancelled;
 };
 
 struct boot_kthread_creator {
@@ -292,6 +297,14 @@ struct boot_kthread_creator {
 
 /* Publication and legacy queues/counters are protected by kthread_create_lock. */
 static struct boot_kthread_pool *boot_creators __read_mostly;
+static bool boot_rcu_exp_direct __ro_after_init;
+static atomic_t boot_rcu_exp_requests = ATOMIC_INIT(0);
+
+static int __init boot_rcu_exp_setup(char *arg)
+{
+	return arg ? kstrtobool(arg, &boot_rcu_exp_direct) : -EINVAL;
+}
+early_param("cpuhp.rcu_exp_direct", boot_rcu_exp_setup);
 
 static bool boot_supply_ready(struct boot_kthread_creator *creator)
 {
@@ -444,6 +457,7 @@ static bool __init boot_actor_enter(unsigned int cpu, enum KTHREAD_BITS bit)
 		if (boot_bulk_fork_active()) {
 			spin_lock_init(&c->direct.lock);
 			init_completion(&c->direct.drained);
+			init_completion(&c->direct.rcu_drained);
 		}
 		c->pool = pool;
 		c->cpu = cpu;
@@ -502,6 +516,17 @@ static void boot_creator_request_done(struct kthread_create_info *create,
 
 	if (!creator)
 		return;
+	if (create->rcu_direct) {
+		struct boot_creator_direct *d = &creator->direct;
+
+		guard(spinlock)(&d->lock);
+		d->rcu_ready += !error && !cancelled;
+		d->rcu_failed += error && !cancelled;
+		d->rcu_cancelled += cancelled;
+		if (!--d->rcu_inflight)
+			complete_all(&d->rcu_drained);
+		return;
+	}
 	pool = creator->pool;
 	trace_boot_kthread_request(&create->creator_trace, cancelled ? BCR_CANCEL : BCR_DONE,
 				   cancelled || error ? 0 : task_pid_nr(current),
@@ -549,6 +574,9 @@ static int boot_creator_child_setup(struct kthread_create_info *create)
 
 	if (!create->creator)
 		return 0;
+	if (create->rcu_direct)
+		return current->migration_disabled ? -EXDEV :
+			boot_creator_child_context(create->creator, create->node);
 	trace_boot_kthread_request(&create->creator_trace, BCR_CHILD,
 				   task_pid_nr(current), task_ppid_nr(current),
 				   to_kthread(current)->node, false, 0);
@@ -569,6 +597,57 @@ static bool boot_creator_key_valid(const struct boot_kthread_key *key)
 		 (key->kind == BKT_WORKQUEUE && key->slot <= 2)) &&
 		key->target < nr_cpu_ids && cpu_possible(key->target) &&
 		!cpu_online(key->target);
+}
+
+bool __init boot_rcu_exp_stage_bound(unsigned int cpu, unsigned int target)
+{
+	struct kthread *kt;
+
+	if (!boot_rcu_exp_direct || system_state != SYSTEM_SCHEDULING ||
+	    !cpuhp_owner_shared() || !boot_creators_auto || !boot_bulk_fork_target(target))
+		return false;
+	kt = tsk_is_kthread(current);
+	return kt && test_bit(KTHREAD_BOOT_ELASTIC, &kt->flags) &&
+		kthread_is_per_cpu(current) && (current->flags & PF_NO_SETAFFINITY) &&
+		cpu == raw_smp_processor_id() && cpu_active(cpu) &&
+		!current->migration_disabled && current->cpus_ptr == &current->cpus_mask &&
+		!current->user_cpus_ptr && cpumask_equal(current->cpus_ptr, cpumask_of(cpu));
+}
+
+/*
+ * An expedited RCU worker is unbound, not an inventory role for the target.
+ * Only the already-enlisted FULL actor runs this ordinary kernel_thread()
+ * fork. Leave the normal kthreadd route intact if the issuer isn't eligible.
+ */
+static bool boot_rcu_exp_fork(struct kthread_create_info *create, bool observe)
+{
+	struct boot_kthread_pool *pool = READ_ONCE(boot_creators);
+	struct boot_kthread_creator *creator;
+	struct kthread *kt = tsk_is_kthread(current);
+	unsigned int cpu;
+
+	if (!pool || !kt || !test_bit(KTHREAD_BOOT_ELASTIC, &kt->flags) ||
+	    !kthread_is_per_cpu(current) || !boot_creators_auto ||
+	    !boot_bulk_fork_target(create->boot_key.target))
+		return false;
+	cpu = raw_smp_processor_id();
+	creator = &pool->creators[cpu];
+	if (creator->task != current || !cpu_active(cpu) ||
+	    current->migration_disabled || current->cpus_ptr != &current->cpus_mask ||
+	    current->user_cpus_ptr ||
+	    !cpumask_equal(current->cpus_ptr, cpumask_of(cpu)))
+		return false;
+
+	create->rcu_direct = true;
+	create->creator = creator;
+	scoped_guard(spinlock, &creator->direct.lock) {
+		if (!creator->direct.rcu_inflight++)
+			reinit_completion(&creator->direct.rcu_drained);
+	}
+	if (observe)
+		create->observed.direct_cpu_plus_one = cpu + 1;
+	create_kthread(create);
+	return true;
 }
 
 static void boot_creator_trace_queue(struct boot_kthread_creator *creator,
@@ -1221,11 +1300,22 @@ free_pool:
 static void __init boot_creator_direct_drain(struct boot_kthread_pool *pool)
 {
 	unsigned int cpu, submitted = 0;
+	unsigned int forked = 0, child = 0, failed = 0, cancelled = 0, actors = 0;
 
 	for_each_possible_cpu(cpu) {
 		struct boot_kthread_creator *creator = &pool->creators[cpu];
 		struct boot_creator_direct *direct = &creator->direct;
 
+		if (direct->rcu_forked) {
+			wait_for_completion(&direct->rcu_drained);
+			guard(spinlock)(&direct->lock);
+			WARN_ON_ONCE(direct->rcu_inflight);
+			actors++;
+			forked += direct->rcu_forked;
+			child += direct->rcu_ready;
+			failed += direct->rcu_failed;
+			cancelled += direct->rcu_cancelled;
+		}
 		if (!direct->submitted)
 			continue;
 		wait_for_completion(&direct->drained);
@@ -1243,6 +1333,12 @@ static void __init boot_creator_direct_drain(struct boot_kthread_pool *pool)
 	WARN_ON_ONCE(atomic_read(&pool->fork_active));
 	pool->stats.peak = atomic_read(&pool->fork_peak);
 	boot_bulk_fork_direct_count(submitted);
+	if (boot_rcu_exp_direct) {
+		unsigned int requested = atomic_read(&boot_rcu_exp_requests);
+
+		pr_info("CPUHP RCU exp direct: version=1 requests=%u forked=%u ready=%u fallback=%u failed=%u cancelled=%u actors=%u\n",
+			requested, forked, child, requested - forked, failed, cancelled, actors);
+	}
 }
 
 /**
@@ -1650,7 +1746,7 @@ static int kthread(void *_create)
 	int ret;
 
 #ifdef HAVE_CPUHP_BOOT_PREFETCH
-	if (create->observed.queued)
+	if (create->observed.queued || create->observed.direct_begin)
 		create->observed.child = boot_wait_clock();
 #endif
 	boot_kthread_mark(&create->boot_key, BKT_CHILD, task_pid_nr(current), 0);
@@ -1731,16 +1827,25 @@ static void create_kthread(struct kthread_create_info *create)
 	struct boot_kthread_key key = create->boot_key;
 	struct boot_creator_request_trace sample;
 	bool creator = create->creator;
+	bool traced_creator = creator && !create->rcu_direct;
 	unsigned long flags = CLONE_FS | CLONE_FILES | SIGCHLD;
 	int pid;
 
 	if (creator) {
-		sample = create->creator_trace;
+		if (traced_creator)
+			sample = create->creator_trace;
 		/* The seeded creator's group leader has exit_signal == SIGCHLD. */
 		flags |= CLONE_PARENT;
 	}
 #ifdef CONFIG_NUMA
 	current->pref_node_fork = create->node;
+#endif
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+	if (create->rcu_direct) {
+		create->creator->direct.rcu_forked++;
+		if (create->observed.direct_cpu_plus_one)
+			create->observed.direct_begin = boot_wait_clock();
+	}
 #endif
 	/* We want our own signal handler (we take no signals by default). */
 	if (key.wait)
@@ -1769,7 +1874,7 @@ static void create_kthread(struct kthread_create_info *create)
 	if (key.wait)
 		key.wait->clone_end = boot_wait_clock();
 	boot_kthread_mark(&key, BKT_CLONED, max(pid, 0), min(pid, 0));
-	if (creator)
+	if (traced_creator)
 		trace_boot_kthread_request(&sample, BCR_FORK, max(pid, 0), 0,
 					   sample.node, false, min(pid, 0));
 	if (pid < 0)
@@ -1797,6 +1902,7 @@ struct task_struct *__kthread_create_on_node(int (*threadfn)(void *data),
 	create->creator = NULL;
 	create->supply_request = false;
 	create->bulk_direct = false;
+	create->rcu_direct = false;
 	create->done = &done;
 #ifdef HAVE_CPUHP_BOOT_PREFETCH
 	create->observed = (struct boot_fork_observation){};
@@ -1808,6 +1914,16 @@ struct task_struct *__kthread_create_on_node(int (*threadfn)(void *data),
 		goto free_create;
 	}
 
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+	if (key && key->kind == BKT_RCU_EXP) {
+		atomic_inc(&boot_rcu_exp_requests);
+		if (boot_rcu_exp_fork(create, !!observe))
+			goto wait;
+		/* Not an offline-role key on the fallback kthreadd queue. */
+		create->boot_key = (struct boot_kthread_key){};
+		key = NULL;
+	}
+#endif
 	if (key && boot_creator_fork_direct(create))
 		goto wait;
 	/* A self request can never degrade into a successful kthreadd enqueue. */
@@ -2465,7 +2581,8 @@ EXPORT_SYMBOL_GPL(kthread_worker_fn);
 static __printf(3, 0) struct kthread_worker *
 __kthread_create_worker_on_node(unsigned int flags, int node,
 				const char namefmt[], va_list args,
-				struct boot_fork_observation *observe)
+				struct boot_fork_observation *observe,
+				const struct boot_kthread_key *key)
 {
 	struct kthread_worker *worker;
 	struct task_struct *task;
@@ -2477,7 +2594,7 @@ __kthread_create_worker_on_node(unsigned int flags, int node,
 	kthread_init_worker(worker);
 
 	task = __kthread_create_on_node(kthread_worker_fn, worker,
-					node, namefmt, args, NULL, observe);
+					node, namefmt, args, key, observe);
 	if (IS_ERR(task))
 		goto fail_task;
 
@@ -2508,7 +2625,7 @@ kthread_create_worker_on_node(unsigned int flags, int node, const char namefmt[]
 	va_list args;
 
 	va_start(args, namefmt);
-	worker = __kthread_create_worker_on_node(flags, node, namefmt, args, NULL);
+	worker = __kthread_create_worker_on_node(flags, node, namefmt, args, NULL, NULL);
 	va_end(args);
 
 	return worker;
@@ -2516,7 +2633,7 @@ kthread_create_worker_on_node(unsigned int flags, int node, const char namefmt[]
 EXPORT_SYMBOL(kthread_create_worker_on_node);
 
 #ifdef HAVE_CPUHP_BOOT_PREFETCH
-/* Observe the ordinary untagged route; never supply a boot creator key. */
+/* Boost and nocb workers keep the ordinary untagged route. */
 struct task_struct *boot_rcu_create(struct boot_rcu_worker *w, int (*fn)(void *),
 				    void *data, const char *fmt, ...)
 {
@@ -2536,15 +2653,21 @@ struct task_struct *boot_rcu_create(struct boot_rcu_worker *w, int (*fn)(void *)
 	return p;
 }
 
-struct kthread_worker *boot_rcu_create_worker(struct boot_rcu_worker *w, const char *fmt, ...)
+struct kthread_worker *boot_rcu_create_worker(unsigned int target, struct boot_rcu_worker *w,
+					      const char *fmt, ...)
 {
+	const struct boot_kthread_key key = { .kind = BKT_RCU_EXP, .target = target };
+	bool attempt = boot_rcu_exp_direct && system_state == SYSTEM_SCHEDULING &&
+		       cpuhp_owner_shared() && cpuhp_in_boot_cohort(target) &&
+		       boot_bulk_fork_target(target) && !cpu_online(target);
 	struct kthread_worker *worker;
 	va_list args;
 
 	va_start(args, fmt);
 	if (w)
 		w->begin = boot_wait_clock();
-	worker = __kthread_create_worker_on_node(0, NUMA_NO_NODE, fmt, args, w ? &w->fork : NULL);
+	worker = __kthread_create_worker_on_node(0, NUMA_NO_NODE, fmt, args,
+						 w ? &w->fork : NULL, attempt ? &key : NULL);
 	if (w) {
 		w->returned = boot_wait_clock();
 		w->error = PTR_ERR_OR_ZERO(worker);

@@ -1108,6 +1108,13 @@ Kernel parameters
 			locked guard reads, locked original-site reads and reads
 			replaced; verified reads are not replacements.
 
+	cpuhp.rcu_exp_direct=	[X86-64,EARLY] During admitted owner-shared bulk
+			boot, allow the enlisted, active preparer to fork an
+			expedited RCU leaf worker directly. The ordinary route
+			is used for other workers and runtime hotplug. No
+			change to RCU node locking or worker affinity/priority.
+			Default: off.
+
 	cpuhp.target_softirq=	[X86-64,EARLY] With admitted bulk/elastic fast setup,
 			shared owners, native AMD CPU-info split=1, pipeline and
 			NUMA seeding off, fork ksoftirqd/N in the bound cpuhp/N

@@ -4254,7 +4254,8 @@ static void rcu_thread_affine_rnp(struct task_struct *t, struct rcu_node *rnp)
 
 struct kthread_worker *rcu_exp_gp_kworker;
 
-static void rcu_spawn_exp_par_gp_kworker(struct rcu_node *rnp, struct boot_rcu_worker *w)
+static void rcu_spawn_exp_par_gp_kworker(struct rcu_node *rnp, unsigned int cpu,
+					 struct boot_rcu_worker *w)
 {
 	struct kthread_worker *kworker;
 	const char *name = "rcu_exp_par_gp_kthread_worker/%d";
@@ -4264,10 +4265,10 @@ static void rcu_spawn_exp_par_gp_kworker(struct rcu_node *rnp, struct boot_rcu_w
 	if (rnp->exp_kworker)
 		return;
 
-	kworker = boot_rcu_create_worker(w, name, rnp_index);
+	kworker = boot_rcu_create_worker(cpu, w, name, rnp_index);
 	if (IS_ERR_OR_NULL(kworker)) {
-		pr_err("Failed to create par gp kworker on %d/%d\n",
-		       rnp->grplo, rnp->grphi);
+		pr_err("Failed to create par gp kworker on %d/%d: %pe\n",
+		       rnp->grplo, rnp->grphi, kworker);
 		return;
 	}
 	WRITE_ONCE(rnp->exp_kworker, kworker);
@@ -4350,7 +4351,7 @@ static void rcu_spawn_rnp_kthreads(struct rcu_node *rnp, unsigned int cpu,
 		rcu_spawn_one_boost_kthread(rnp, cost ? &cost->work[BR_BOOST] : NULL);
 		rcu_owner_node_trace(rnp, cpu, "boost_end", shared);
 		rcu_owner_node_trace(rnp, cpu, "exp_begin", shared);
-		rcu_spawn_exp_par_gp_kworker(rnp, cost ? &cost->work[BR_EXP] : NULL);
+		rcu_spawn_exp_par_gp_kworker(rnp, cpu, cost ? &cost->work[BR_EXP] : NULL);
 		rcu_owner_node_trace(rnp, cpu, "exp_end", shared);
 		if (rcu_rnp_kthreads_ready(rnp)) {
 			/* Publish setup to owners bypassing the node mutex. */

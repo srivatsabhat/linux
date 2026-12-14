@@ -4009,10 +4009,12 @@ static void __init boot_stage_work(struct work_struct *work)
 	struct boot_prep_assets *a = &s->assets;
 	unsigned int cpu = s->cpu;
 	bool ahead = s->owned && s->owned->ahead;
+	bool bound = s->owned && s->ctrl && boot_rcu_exp_stage_bound(s->owner, cpu);
 	int ret = 0, workers_ret = 0;
 
-	/* Stage private assets before the optional control-side state walk. */
-	migrate_disable();
+	/* A bound boot actor must not pass a temporary migration pin to a fork. */
+	if (!bound)
+		migrate_disable();
 	if (raw_smp_processor_id() != s->owner) {
 		s->misplaced = true;
 		s->prep_ret = -EXDEV;
@@ -4071,7 +4073,8 @@ out:
 		if (llist_add(&s->ready, &s->flow->ready))
 			wake_up(&onekick_wait);
 	}
-	migrate_enable();
+	if (!bound)
+		migrate_enable();
 }
 
 static void __init boot_stage_discard(struct boot_stage *s)
@@ -6643,6 +6646,7 @@ static void target_times_rcu_header(struct seq_file *m)
 		seq_printf(m, ",%s_begin_ns,%s_queued_ns,%s_picked_ns,%s_child_ns", w, w, w, w);
 		seq_printf(m, ",%s_returned_ns,%s_end_ns,%s_err", w, w, w);
 	}
+	seq_puts(m, ",rcu_exp_direct_cpu,rcu_exp_direct_begin_ns");
 }
 
 static void target_times_rcu(struct seq_file *m, const struct boot_rcu_cost *r)
@@ -6670,6 +6674,10 @@ static void target_times_rcu(struct seq_file *m, const struct boot_rcu_cost *r)
 		if (w->returned)
 			seq_printf(m, "%d", w->error);
 	}
+	seq_putc(m, ',');
+	if (r->work[BR_EXP].fork.direct_cpu_plus_one)
+		seq_printf(m, "%d", r->work[BR_EXP].fork.direct_cpu_plus_one - 1);
+	target_times_span(m, base, r->work[BR_EXP].fork.direct_begin);
 }
 
 static int target_times_show(struct seq_file *m, void *v)

@@ -5,7 +5,7 @@
 #include <linux/kthread.h>
 #include <trace/events/cpuhp.h>
 
-enum boot_kthread_kind { BKT_SMPBOOT = 1, BKT_WORKQUEUE, BKT_TARGET_SOFTIRQ };
+enum boot_kthread_kind { BKT_SMPBOOT = 1, BKT_WORKQUEUE, BKT_RCU_EXP, BKT_TARGET_SOFTIRQ };
 enum boot_kthread_edge {
 	BKT_ENQUEUE = 1, BKT_DEQUEUE, BKT_CLONED, BKT_CHILD, BKT_CREATED,
 	BKT_BIND_BEGIN, BKT_BIND_END, BKT_PARK_BEGIN, BKT_PARK_END,
