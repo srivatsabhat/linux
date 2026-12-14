@@ -225,7 +225,7 @@ void x86_pub_prepare_local(struct x86_pub_target *p)
 static inline bool autonomous_ap(void) { return false; }
 #endif
 
-static void ap_starting(struct cpuhp_finish_sample *sample)
+static void ap_starting(struct cpuhp_finish_sample *sample, u64 *waits)
 {
 	int cpuid = smp_processor_id();
 
@@ -237,11 +237,15 @@ static void ap_starting(struct cpuhp_finish_sample *sample)
 		ap_setup_local();
 	cpuhp_start_mark(sample, ST_APIC);
 #ifdef HAVE_X86_BOOT_DISCOVERY
-	if (local)
+	if (local) {
+		cpuhp_ap_wait_mark(waits, AW_INFO_WANT);
 		raw_spin_lock(&boot_cpuinfo_lock);
+		cpuhp_ap_wait_mark(waits, AW_INFO_LOCK);
+	}
 #endif
 	/* Save the processor parameters. */
 	identify_secondary_cpu(cpuid);
+	cpuhp_ap_wait_mark(waits, AW_IDENTIFIED);
 	cpuhp_start_mark(sample, ST_IDENTIFIED);
 
 	/*
@@ -250,8 +254,10 @@ static void ap_starting(struct cpuhp_finish_sample *sample)
 	 */
 	set_cpu_sibling_map(cpuid);
 #ifdef HAVE_X86_BOOT_DISCOVERY
-	if (local)
+	if (local) {
+		cpuhp_ap_wait_mark(waits, AW_INFO_DONE);
 		raw_spin_unlock(&boot_cpuinfo_lock);
+	}
 #endif
 	cpuhp_start_mark(sample, ST_SIBLINGS);
 
@@ -292,6 +298,7 @@ static void notrace __noendbr start_secondary(void *unused)
 {
 	struct cpuhp_finish_sample *sample;
 	bool local;
+	u64 *waits;
 
 	/*
 	 * Don't put *anything* except direct CPU state initialization
@@ -350,14 +357,17 @@ static void notrace __noendbr start_secondary(void *unused)
 		cpuhp_onekick_starting(raw_smp_processor_id());
 #endif
 	sample = cpuhp_start_slot();
+	waits = local ? cpuhp_ap_wait_slot(raw_smp_processor_id()) : NULL;
 	cpuhp_start_mark(sample, ST_RCU_READY);
 	x86_cpuinit.early_percpu_clock_init();
 	cpuhp_start_mark(sample, ST_EARLY_CLOCK);
 
-	ap_starting(sample);
+	ap_starting(sample, waits);
 
 	/* Check TSC synchronization with the control CPU. */
+	cpuhp_ap_wait_mark(waits, AW_TSC_BEGIN);
 	check_tsc_sync_target();
+	cpuhp_ap_wait_mark(waits, AW_TSC_DONE);
 	cpuhp_start_mark(sample, ST_TSC);
 
 	/*
@@ -368,8 +378,11 @@ static void notrace __noendbr start_secondary(void *unused)
 #ifdef HAVE_X86_BOOT_DISCOVERY
 	if (local) {
 		/* Calibration writes the global LPJ and can read a package peer's LPJ. */
+		cpuhp_ap_wait_mark(waits, AW_CAL_WANT);
 		guard(raw_spinlock)(&boot_cpuinfo_lock);
+		cpuhp_ap_wait_mark(waits, AW_CAL_LOCK);
 		ap_calibrate_delay();
+		cpuhp_ap_wait_mark(waits, AW_CAL_DONE);
 	} else
 #endif
 		ap_calibrate_delay();
@@ -398,6 +411,7 @@ static void notrace __noendbr start_secondary(void *unused)
 		 * vectors. This is the AP's idle task, not interrupt context.
 		 * It cannot sleep. Do not hold up an RCU waiter while contended.
 		 */
+		cpuhp_ap_wait_mark(waits, AW_IRQ_WANT);
 		while (!irq_trylock_sparse()) {
 			unsigned long flags = current->flags;
 
@@ -407,10 +421,13 @@ static void notrace __noendbr start_secondary(void *unused)
 			ct_idle_exit();
 			current_restore_flags(flags, PF_IDLE);
 		}
+		cpuhp_ap_wait_mark(waits, AW_IRQ_LOCK);
 	}
 	lock_vector_lock();
+	cpuhp_ap_wait_mark(waits, AW_VECTOR_LOCK);
 	set_cpu_online(smp_processor_id(), true);
 	lapic_online();
+	cpuhp_ap_wait_mark(waits, AW_VECTOR_DONE);
 	unlock_vector_lock();
 	if (local)
 		irq_unlock_sparse();

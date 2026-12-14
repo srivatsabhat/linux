@@ -3,6 +3,7 @@
  * (C) 2001, 2002, 2003, 2004 Rusty Russell
  */
 #include <linux/sched/mm.h>
+#include <linux/sched/cputime.h>
 #include <linux/proc_fs.h>
 #include <linux/smp.h>
 #include <linux/init.h>
@@ -43,6 +44,8 @@
 #include <linux/workqueue.h>
 #include <linux/ring_buffer.h>
 #include <linux/context_tracking.h>
+#include <linux/debugfs.h>
+#include <linux/seq_file.h>
 
 #include <trace/events/power.h>
 #define CREATE_TRACE_POINTS
@@ -54,6 +57,41 @@
 
 #ifdef HAVE_CPUHP_BOOT_PREFETCH
 #include <asm/boot-discovery.h>
+
+struct boot_callback_cost {
+	u64 total, longest, longest_begin;
+	unsigned int count;
+	char name[64];
+};
+
+struct boot_ap_cost {
+	u64 entry, handoff, thread;
+	u64 arch[AW_COUNT];
+	struct boot_callback_cost prep, starting, online;
+};
+
+/* The instrumented boot contexts drain before init memory is released. */
+u64 __ref boot_wait_clock(void)
+{
+	return smp_boot_stamp();
+}
+
+void __init boot_role_begin(struct boot_role_wait *r, const char *name)
+{
+	if (r) {
+		r->name = name;
+		r->runtime = task_sched_runtime(current);
+		r->begin = smp_boot_stamp();
+	}
+}
+
+void __init boot_role_end(struct boot_role_wait *r)
+{
+	if (r) {
+		r->end = smp_boot_stamp();
+		r->runtime = task_sched_runtime(current) - r->runtime;
+	}
+}
 #endif
 
 #if defined(HAVE_CPUHP_FINISH_TIMING) && defined(CONFIG_HYPERV)
@@ -97,6 +135,7 @@ struct combined_prefix_sample {
  * @boot_group:	Boot group identifier used in trace records
  * @prefix_limit:	Last STARTING state included in the target-local prefix
  * @boot_assets:	Resources staged for this CPU's PREPARE callbacks, or NULL
+ * @boot_cost:	Optional per-target record of boot waits and callback timings
  * @wd_guard:	Serialize this CPU's hardlockup detector setup during boot
  * @row_notify:	Wake the row coordinator when this AP's posted work completes
  * @boot_parent_plus_one:	SMT primary CPU number plus one, or zero if none
@@ -147,6 +186,7 @@ struct cpuhp_cpu_state {
 #endif
 #ifdef HAVE_CPUHP_BOOT_PREFETCH
 	struct boot_prep_assets *boot_assets;
+	struct boot_ap_cost *boot_cost;
 	bool wd_guard, row_notify;
 	unsigned int boot_parent_plus_one;
 	struct combined_prefix_sample *prefix_sample;
@@ -165,6 +205,20 @@ struct cpuhp_cpu_state {
 static DEFINE_PER_CPU(struct cpuhp_cpu_state, cpuhp_state) = {
 	.fail = CPUHP_INVALID,
 };
+
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+u64 *cpuhp_ap_wait_slot(unsigned int cpu)
+{
+	struct boot_ap_cost *cost = READ_ONCE(per_cpu(cpuhp_state, cpu).boot_cost);
+
+	return cost ? cost->arch : NULL;
+}
+
+void __ref __cpuhp_ap_wait_mark(u64 *stamps, enum cpuhp_ap_wait_edge edge)
+{
+	stamps[edge] = smp_boot_stamp();
+}
+#endif
 
 #ifdef HAVE_CPUHP_FINISH_TIMING
 static enum { FT_OFF, FT_HV, FT_TEST } finish_clock __ro_after_init;
@@ -449,7 +503,7 @@ static bool cpuhp_step_empty(bool bringup, struct cpuhp_step *step)
 }
 
 /**
- * cpuhp_invoke_callback - Invoke the callbacks for a given state
+ * __cpuhp_invoke_callback - Invoke the callbacks for a given state
  * @cpu:	The cpu for which the callback should be invoked
  * @state:	The state to do callbacks for
  * @bringup:	True if the bringup callback should be invoked
@@ -460,7 +514,7 @@ static bool cpuhp_step_empty(bool bringup, struct cpuhp_step *step)
  *
  * Return: %0 on success or a negative errno code
  */
-static int cpuhp_invoke_callback(unsigned int cpu, enum cpuhp_state state,
+static int __cpuhp_invoke_callback(unsigned int cpu, enum cpuhp_state state,
 				 bool bringup, struct hlist_node *node,
 				 struct hlist_node **lastp)
 {
@@ -565,6 +619,38 @@ err:
 		WARN_ON_ONCE(rollback_ret);
 	}
 	return ret;
+}
+
+static int cpuhp_invoke_callback(unsigned int cpu, enum cpuhp_state state,
+				 bool bringup, struct hlist_node *node, struct hlist_node **lastp)
+{
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+	struct boot_ap_cost *cost = READ_ONCE(st->boot_cost);
+
+	if (unlikely(cost) && bringup && (st->ctrlprep || st->onekick)) {
+		struct boot_callback_cost *c = st->ctrlprep ? &cost->prep :
+			state < CPUHP_AP_ONLINE ? &cost->starting : &cost->online;
+		u64 start = boot_wait_clock(), end;
+		int ret;
+
+		ret = __cpuhp_invoke_callback(cpu, state, bringup, node, lastp);
+		end = boot_wait_clock();
+		if (start && end >= start) {
+			u64 span = end - start;
+
+			if (!c->count || span > c->longest) {
+				c->longest = span;
+				c->longest_begin = start;
+				strscpy(c->name, cpuhp_get_step(state)->name ?: "unnamed");
+			}
+			c->total += span;
+			c->count++;
+		}
+		return ret;
+	}
+#endif
+	return __cpuhp_invoke_callback(cpu, state, bringup, node, lastp);
 }
 
 /*
@@ -682,7 +768,10 @@ void cpuhp_onekick_starting(unsigned int cpu)
 {
 	struct x86_pub_target *p = raw_cpu_read(x86_pub_target);
 	struct onekick_sample *s = raw_cpu_read(cpuhp_state.one_sample);
+	struct boot_ap_cost *cost = raw_cpu_read(cpuhp_state.boot_cost);
 
+	if (cost)
+		cost->entry = boot_wait_clock();
 	if (s) {
 		if (p->cpu != cpu || current != idle_thread_get(cpu) || !irqs_disabled())
 			panic("CPUHP onekick: invalid native START context on CPU%u", cpu);
@@ -1740,6 +1829,11 @@ static void cpuhp_thread_fun(unsigned int cpu)
 	smp_mb();
 	if (st->state == CPUHP_AP_ONLINE_IDLE)
 		finish_mark(st, FT_RUN);
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+	if (unlikely(st->boot_cost) && st->onekick && st->state == CPUHP_AP_ONLINE_IDLE &&
+	    !st->boot_cost->thread)
+		st->boot_cost->thread = boot_wait_clock();
+#endif
 
 	/*
 	 * The BP holds the hotplug lock, but we're now running on the AP,
@@ -2340,6 +2434,8 @@ void cpuhp_online_idle(enum cpuhp_state state)
 			cpu_relax();
 		onekick_event(cpu, ONE_RESOURCE, 0);
 		onekick_event(cpu, ONE_HANDOFF, 0);
+		if (st->boot_cost)
+			st->boot_cost->handoff = boot_wait_clock();
 		/* The hotplug thread must see ONLINE_IDLE before its first callback. */
 		smp_store_release(&st->should_run, true);
 		kthread_boot_unpark_bound(st->thread);
@@ -2580,6 +2676,8 @@ static bool early_prepare_requested __initdata;
 static bool early_prepare_declined __initdata;
 static bool bulk_prepare_requested __initdata;
 static bool bulk_prepare_declined __initdata;
+static bool numa_seed_requested __initdata;
+static bool target_times_requested __initdata;
 
 static void __init owner_early_decline(const char *why)
 {
@@ -2710,6 +2808,18 @@ static int __init parse_bulk_prepare(char *arg)
 	return arg ? kstrtobool(arg, &bulk_prepare_requested) : -EINVAL;
 }
 early_param("cpuhp.bulk_prepare", parse_bulk_prepare);
+
+static int __init parse_numa_seed(char *arg)
+{
+	return arg ? kstrtobool(arg, &numa_seed_requested) : -EINVAL;
+}
+early_param("cpuhp.numa_seed", parse_numa_seed);
+
+static int __init parse_target_times(char *arg)
+{
+	return arg ? kstrtobool(arg, &target_times_requested) : -EINVAL;
+}
+early_param("cpuhp.target_times", parse_target_times);
 
 static bool __init elastic_direct_setup(void)
 {
@@ -2908,6 +3018,8 @@ struct boot_ready {
 
 struct boot_owner_shard {
 	raw_spinlock_t lock;
+	struct boot_owner_target *node_seed;
+	bool seed_prioritized;
 	struct list_head ready;
 	struct list_head prepare;
 	struct list_head formal;
@@ -2961,6 +3073,22 @@ struct boot_owner_worker {
 	unsigned int prep_jobs, prep_local, prep_before_parent, prep_before_seed;
 } ____cacheline_aligned_in_smp;
 
+struct boot_target_times {
+	u64 eligible, build, bundle, idle, formal, bound, ready, claim, kick, full;
+	u64 planned, idle_pick, formal_post, formal_pick, formal_end, send_return;
+	struct boot_idle_wait idle_work;
+	struct boot_ap_cost ap;
+	const char *status;
+	int node, parent, builder, preparer, sender, idle_issuer;
+	bool smt_seed, node_seed;
+};
+
+static struct boot_target_times *saved_target_times __initdata;
+static struct boot_role_wait *saved_role_waits __initdata;
+static unsigned int wait_roles_per_cpu __ro_after_init;
+static u64 wait_main_release __ro_after_init;
+static u64 target_times_origin __ro_after_init;
+
 struct boot_owner {
 	struct boot_ready *ctx;
 	struct onekick_run *run;
@@ -2969,6 +3097,10 @@ struct boot_owner {
 	struct boot_owner_target *targets;
 	struct boot_ahead *ahead;
 	struct smpboot_catalogue *catalogue;
+	struct boot_target_times *times;
+	struct boot_role_wait *roles;
+	unsigned int nr_node_seeds;
+	atomic_t next_seed_node;
 	unsigned int nr_shards, epoch;
 	atomic_t trace_ready, ahead_used, ahead_empty;
 	bool arch, creators, diagnostic, supplying;
@@ -3115,6 +3247,8 @@ static void __init elastic_queue_formal(struct boot_owner *b, struct boot_owner_
 	if (a->state != AHEAD_READY)
 		panic("CPUHP early prepare: CPU%u lacks a complete bundle", t->cpu);
 	t->prepare = OWNER_PREP_QUEUED;
+	if (b->times)
+		b->times[t->cpu].formal_post = smp_boot_stamp();
 	list_add_tail(&t->prep, &s->formal);
 	atomic_inc(&b->elastic_formal);
 }
@@ -3129,9 +3263,13 @@ static void __init owner_early_mark(struct boot_owner *b, struct boot_owner_targ
 
 	lockdep_assert_held(&b->shards[t->shard].lock);
 	if (edge == CPUHP_WAVE_PREPARE_BEGIN) {
+		if (b->times)
+			b->times[t->cpu].formal = smp_boot_stamp();
 		t->prep_before_idle = before_idle;
 		t->prep_before_parent = before_parent;
 	} else {
+		if (b->times)
+			b->times[t->cpu].bound = smp_boot_stamp();
 		t->bind_before_idle = before_idle;
 		t->bind_before_parent = before_parent;
 	}
@@ -3150,6 +3288,8 @@ static void __init elastic_idle_complete(struct boot_owner *b, unsigned int cpu,
 			t->prepare == OWNER_PREP_BOUND : b->ahead[cpu].state == AHEAD_READY);
 	t->idle_error = ret;
 	t->idle_ready = true;
+	if (b->times && !ret)
+		b->times[cpu].idle = smp_boot_stamp();
 	if (!ret)
 		secondary_target_event(cpu, CPUHP_WAVE_IDLE_READY);
 	elastic_make_launchable(b, t);
@@ -3158,6 +3298,10 @@ static void __init elastic_idle_complete(struct boot_owner *b, unsigned int cpu,
 
 static void __init elastic_idle_ready(struct boot_owner *b, unsigned int cpu)
 {
+	if (b->times) {
+		b->times[cpu].idle_pick = smp_boot_stamp();
+		b->times[cpu].idle_issuer = raw_smp_processor_id();
+	}
 	elastic_idle_complete(b, cpu, boot_idle_prepare_cpu(cpu));
 }
 
@@ -3172,6 +3316,8 @@ static void __init owner_publish(struct boot_owner *b, unsigned int cpu,
 	if (t->eligible || t->claimed)
 		panic("CPUHP owner: duplicate eligibility for CPU%u", cpu);
 	t->eligible = true;
+	if (b->times)
+		b->times[cpu].eligible = smp_boot_stamp();
 	if (b->elastic) {
 		secondary_target_event(cpu, CPUHP_WAVE_ELIGIBLE);
 		elastic_make_launchable(b, t);
@@ -3317,6 +3463,8 @@ static void __init owner_build_bundle(struct boot_owner *b, struct boot_owner_ta
 		a->built = true;
 		a->before_claim = !t->claimed;
 		a->state = AHEAD_READY;
+		if (b->times)
+			b->times[t->cpu].bundle = smp_boot_stamp();
 		if (b->elastic)
 			secondary_target_event(t->cpu, CPUHP_WAVE_BUNDLE_READY);
 		owner_ahead_event(t->cpu, CPUHP_AHEAD_READY, a);
@@ -3761,8 +3909,12 @@ static void __init ctrlprep_target(struct boot_stage *s)
 
 		scoped_guard(raw_spinlock_irqsave, &s->owned->shards[t->shard].lock)
 			owner_early_mark(s->owned, t, CPUHP_WAVE_PREPARE_BEGIN);
+	} else if (s->owned && s->owned->times) {
+		s->owned->times[cpu].formal = smp_boot_stamp();
 	}
 	ret = cpuhp_invoke_callback_range(true, cpu, st, goal);
+	if (s->owned && s->owned->times)
+		s->owned->times[cpu].formal_end = smp_boot_stamp();
 	if (ret) {
 		cpuhp_reset_state(cpu, st, CPUHP_OFFLINE);
 		s->prep_undo = true;
@@ -5250,6 +5402,12 @@ static void __init owner_stage_init(struct boot_owner_worker *w, struct boot_own
 	s->assets.tag_kthreads = boot_kthread_creators_requested() || trace_cpuhp_kthread_enabled();
 	s->assets.audit_kthread_handoff = !!b->ahead;
 	s->assets.catalogue = b->catalogue;
+	if (b->times) {
+		if (!early)
+			b->times[t->cpu].formal_pick = smp_boot_stamp();
+		s->assets.role_waits = b->ahead[t->cpu].assets.role_waits;
+		s->assets.nr_smp_roles = b->ahead[t->cpu].assets.nr_smp_roles;
+	}
 }
 
 static int __init owner_stage(struct boot_owner_worker *w, struct boot_owner_target *t)
@@ -5358,6 +5516,8 @@ static void __init owner_kick(struct boot_owner_worker *w, struct boot_owner_tar
 	if (b->catalogue)
 		t->kick_stamp = smp_boot_stamp();
 	ret = x86_boot_send_kick(cpu, &tx->kick);
+	if (b->times)
+		b->times[cpu].send_return = smp_boot_stamp();
 	tx->result = ret;
 	w->returned++;
 	owner_target_event(b, cpu, CPUHP_OWNER_WORKER, CPUHP_OWNER_RETURN, CPUHP_OWNER_NONE, ret);
@@ -5467,6 +5627,8 @@ static void __init owner_launch(struct boot_owner_worker *w, struct boot_owner_t
 	}
 	w->binds++;
 	/* The target idle task acquires this before unpark, without a BP grant. */
+	if (b->times)
+		b->times[cpu].bound = smp_boot_stamp();
 	smp_store_release(&p->thread_ready, true);
 	owner_target_event(b, cpu, CPUHP_OWNER_WORKER, CPUHP_OWNER_BIND, CPUHP_OWNER_NONE, 0);
 	reason = CPUHP_OWNER_ARCH_FAILED;
@@ -5507,7 +5669,7 @@ static void __init owner_work(struct work_struct *work)
 }
 
 static struct boot_owner_target *__init
-elastic_prep_take(struct boot_owner *b, unsigned int id)
+elastic_prep_take(struct boot_owner *b, unsigned int id, bool seed_only)
 {
 	struct boot_owner_shard *s = &b->shards[id];
 	struct boot_owner_target *t;
@@ -5515,7 +5677,15 @@ elastic_prep_take(struct boot_owner *b, unsigned int id)
 	unsigned long flags;
 
 	raw_spin_lock_irqsave(&s->lock, flags);
-	t = list_first_entry_or_null(&s->prepare, struct boot_owner_target, prep);
+	if (seed_only) {
+		t = s->node_seed;
+		if (t && (!t->planned || b->ahead[t->cpu].state != AHEAD_EMPTY))
+			t = NULL;
+		if (t)
+			s->seed_prioritized = true;
+	} else {
+		t = list_first_entry_or_null(&s->prepare, struct boot_owner_target, prep);
+	}
 	if (t) {
 		list_del_init(&t->prep);
 		a = &b->ahead[t->cpu];
@@ -5523,6 +5693,8 @@ elastic_prep_take(struct boot_owner *b, unsigned int id)
 		a->epoch = b->epoch;
 		a->producer_cpu = raw_smp_processor_id();
 		a->producer_pid = task_pid_nr(current);
+		if (b->times)
+			b->times[t->cpu].build = smp_boot_stamp();
 		atomic_dec(&b->elastic_prepare);
 		atomic_inc(&b->ahead_used);
 		/* A different FULL CPU can now build the idle task alongside this bundle. */
@@ -5532,6 +5704,28 @@ elastic_prep_take(struct boot_owner *b, unsigned int id)
 	}
 	raw_spin_unlock_irqrestore(&s->lock, flags);
 	return t;
+}
+
+static struct boot_owner_target *__init elastic_node_seed_take(struct boot_owner *b)
+{
+	struct boot_owner_target *t;
+	unsigned int id;
+
+	/* Never put a remote bundle ahead of the first SMT kick. */
+	if (!b->nr_node_seeds || (b->preseed_only && !READ_ONCE(b->first_kick)) ||
+	    atomic_read(&b->next_seed_node) >= b->nr_shards)
+		return NULL;
+
+	for (;;) {
+		id = atomic_fetch_add_unless(&b->next_seed_node, 1, b->nr_shards);
+		if (id >= b->nr_shards)
+			return NULL;
+		if (!b->shards[id].node_seed)
+			continue;
+		t = elastic_prep_take(b, id, true);
+		if (t)
+			return t;
+	}
 }
 
 static bool __init elastic_do_formal(struct boot_owner_worker *w, unsigned int local)
@@ -5552,6 +5746,8 @@ static bool __init elastic_do_formal(struct boot_owner_worker *w, unsigned int l
 					panic("CPUHP early prepare: invalid queued CPU%u", t->cpu);
 				list_del_init(&t->prep);
 				t->prepare = OWNER_PREP_ACTIVE;
+				if (b->times)
+					b->times[t->cpu].formal_pick = smp_boot_stamp();
 				atomic_dec(&b->elastic_formal);
 			}
 		}
@@ -5629,8 +5825,15 @@ static void __ref elastic_dispatch(struct boot_owner *b, unsigned int cpu)
 			for (i = 0; !t && i < b->nr_shards; i++)
 				t = elastic_idle_take(b, (local + i) % b->nr_shards, prep_pending);
 			if (t) {
-				int ret = boot_idle_prepare_helper(t->cpu, cpu);
+				struct boot_target_times *r = b->times ? &b->times[t->cpu] : NULL;
+				int ret;
 
+				if (r) {
+					r->idle_pick = smp_boot_stamp();
+					r->idle_issuer = cpu;
+				}
+				ret = boot_idle_prepare_helper(t->cpu, cpu,
+							       r ? &r->idle_work : NULL);
 				elastic_idle_complete(b, t->cpu, ret);
 				prefer_idle = false;
 				cond_resched();
@@ -5642,8 +5845,9 @@ static void __ref elastic_dispatch(struct boot_owner *b, unsigned int cpu)
 			continue;
 		}
 		if (atomic_read(&b->elastic_prepare)) {
+			t = elastic_node_seed_take(b);
 			for (i = 0; !t && i < b->nr_shards; i++)
-				t = elastic_prep_take(b, (local + i) % b->nr_shards);
+				t = elastic_prep_take(b, (local + i) % b->nr_shards, false);
 		}
 		if (!t)
 			break;
@@ -5764,6 +5968,8 @@ static void __init elastic_plan(struct boot_owner *b, unsigned int cpu)
 
 	raw_spin_lock_irqsave(&s->lock, flags);
 	t->planned = true;
+	if (b->times)
+		b->times[cpu].planned = smp_boot_stamp();
 	list_add_tail(&t->prep, &s->prepare);
 	atomic_inc(&b->elastic_prepare);
 	if (b->idle_helpers && !t->idle_ready && !t->idle_queued) {
@@ -5896,6 +6102,8 @@ static void __init elastic_epoch(struct boot_owner *b, const struct cpumask *int
 	 */
 	b->preseed_only = seed && b->permanent;
 	b->preseed_closed = false;
+	if (b->times && !seed)
+		wait_main_release = smp_boot_stamp();
 	if (seed) {
 		elastic_idle_ready(b, child);
 		elastic_plan(b, child);
@@ -6230,15 +6438,273 @@ static void __init owner_finish(struct boot_owner *b, const struct cpumask *inte
 	}
 }
 
+static void __init owner_init_node_seeds(struct boot_owner *b, const struct cpumask *intended,
+					 unsigned int smp_roles)
+{
+	unsigned int bp = get_boot_cpu_id(), cpu;
+	int home = cpu_to_node(bp);
+
+	if (numa_seed_requested) {
+		for_each_cpu_and(cpu, intended, cpuhp_get_primary_thread_mask()) {
+			struct boot_owner_target *t = &b->targets[cpu];
+			struct boot_owner_shard *s = &b->shards[t->shard];
+
+			if (t->shard == home || s->node_seed)
+				continue;
+			s->node_seed = t;
+			b->nr_node_seeds++;
+		}
+		atomic_set(&b->next_seed_node, 0);
+	}
+
+	if (!target_times_requested)
+		return;
+	if (!IS_ENABLED(CONFIG_DEBUG_FS) || !smp_boot_start_stamp()) {
+		pr_warn("CPUHP target times unavailable: need debugfs and a working SMP clock\n");
+		return;
+	}
+	b->times = kvcalloc(nr_cpu_ids, sizeof(*b->times), GFP_KERNEL | __GFP_NOWARN);
+	/* The two threaded workqueue pools follow the actual smpboot catalogue. */
+	if (!check_add_overflow(smp_roles, 2U, &wait_roles_per_cpu))
+		b->roles = kvcalloc(array_size(nr_cpu_ids, wait_roles_per_cpu), sizeof(*b->roles),
+				    GFP_KERNEL | __GFP_NOWARN);
+	if (!b->times || !b->roles) {
+		kvfree(b->times);
+		b->times = NULL;
+		pr_warn("CPUHP target times unavailable: no storage for %u CPUs\n", nr_cpu_ids);
+		return;
+	}
+	target_times_origin = smp_boot_start_stamp();
+	b->times[bp] = (struct boot_target_times) {
+		.status = "boot", .node = home, .parent = -1,
+		.builder = -1, .preparer = -1, .sender = -1,
+	};
+	b->times[bp].idle_work.creator = -1;
+	for_each_cpu(cpu, intended) {
+		struct boot_prep_assets *a = &b->ahead[cpu].assets;
+
+		a->role_waits = &b->roles[(size_t)cpu * wait_roles_per_cpu];
+		a->nr_smp_roles = smp_roles;
+		WRITE_ONCE(per_cpu(cpuhp_state, cpu).boot_cost, &b->times[cpu].ap);
+	}
+}
+
+static void *target_times_start(struct seq_file *m, loff_t *pos)
+{
+	struct boot_target_times *rows = m->private;
+
+	if (!*pos)
+		return SEQ_START_TOKEN;
+	return *pos <= nr_cpu_ids ? &rows[*pos - 1] : NULL;
+}
+
+static void *target_times_next(struct seq_file *m, void *v, loff_t *pos)
+{
+	++*pos;
+	return target_times_start(m, pos);
+}
+
+static void target_times_stop(struct seq_file *m, void *v) { }
+
+static void target_times_span(struct seq_file *m, u64 start, u64 end)
+{
+	seq_putc(m, ',');
+	if (start && end >= start)
+		seq_printf(m, "%llu", end - start);
+}
+
+static void target_times_cb(struct seq_file *m, const struct boot_callback_cost *c)
+{
+	seq_printf(m, ",%u,%llu,%llu", c->count, c->total, c->longest);
+	target_times_span(m, target_times_origin, c->longest_begin);
+	seq_putc(m, ',');
+	seq_escape(m, c->name, ",\n\r\\");
+}
+
+static int target_times_show(struct seq_file *m, void *v)
+{
+	struct boot_target_times *r = v, *rows = m->private;
+	u64 base = target_times_origin;
+	unsigned int i;
+
+	if (v == SEQ_START_TOKEN) {
+		seq_puts(m, "cpu,node,parent,smt_seed,node_seed,status,builder,preparer,sender,");
+		seq_puts(m, "eligible_ns,build_ns,bundle_ns,idle_ns,prepare_ns,bind_ns,");
+		seq_puts(m, "ready_ns,claim_ns,kick_ns,full_ns,ready_to_claim_ns,");
+		seq_puts(m, "claim_to_kick_ns,kick_to_full_ns,main_release_ns,planned_ns,idle_pick_ns,");
+		seq_puts(m, "idle_post_ns,idle_dequeue_ns,idle_begin_ns,idle_end_ns,idle_cpu,");
+		seq_puts(m, "formal_post_ns,formal_pick_ns,formal_end_ns,ap_entry_ns,handoff_ns,");
+		seq_puts(m, "hp_thread_ns,prep_count,prep_total_ns,prep_max_ns,prep_max_at_ns,prep_state,");
+		seq_puts(m, "starting_count,starting_total_ns,starting_max_ns,starting_max_at_ns,");
+		seq_puts(m, "starting_state,online_count,online_total_ns,online_max_ns,");
+		seq_puts(m, "online_max_at_ns,online_state,idle_issuer,send_return_ns,");
+		seq_puts(m, "info_want_ns,info_lock_ns,identified_ns,info_done_ns,");
+		seq_puts(m, "tsc_begin_ns,tsc_done_ns,cal_want_ns,cal_lock_ns,cal_done_ns,");
+		seq_puts(m, "irq_want_ns,irq_lock_ns,vector_lock_ns,vector_done_ns\n");
+		return 0;
+	}
+	if (!r->status)
+		return 0;
+	seq_printf(m, "%td,%d,%d,%d,%d,%s,%d,%d,%d", r - rows, r->node, r->parent,
+		   r->smt_seed, r->node_seed, r->status, r->builder, r->preparer, r->sender);
+	target_times_span(m, base, r->eligible);
+	target_times_span(m, base, r->build);
+	target_times_span(m, base, r->bundle);
+	target_times_span(m, base, r->idle);
+	target_times_span(m, base, r->formal);
+	target_times_span(m, base, r->bound);
+	target_times_span(m, base, r->ready);
+	target_times_span(m, base, r->claim);
+	target_times_span(m, base, r->kick);
+	target_times_span(m, base, r->full);
+	target_times_span(m, r->ready, r->claim);
+	target_times_span(m, r->claim, r->kick);
+	target_times_span(m, r->kick, r->full);
+	target_times_span(m, base, wait_main_release);
+	target_times_span(m, base, r->planned);
+	target_times_span(m, base, r->idle_pick);
+	target_times_span(m, base, r->idle_work.posted);
+	target_times_span(m, base, r->idle_work.picked);
+	target_times_span(m, base, r->idle_work.begin);
+	target_times_span(m, base, r->idle_work.end);
+	seq_printf(m, ",%d", r->idle_work.creator);
+	target_times_span(m, base, r->formal_post);
+	target_times_span(m, base, r->formal_pick);
+	target_times_span(m, base, r->formal_end);
+	target_times_span(m, base, r->ap.entry);
+	target_times_span(m, base, r->ap.handoff);
+	target_times_span(m, base, r->ap.thread);
+	target_times_cb(m, &r->ap.prep);
+	target_times_cb(m, &r->ap.starting);
+	target_times_cb(m, &r->ap.online);
+	seq_printf(m, ",%d", r->idle_pick ? r->idle_issuer : -1);
+	target_times_span(m, base, r->send_return);
+	for (i = 0; i < AW_COUNT; i++)
+		target_times_span(m, base, r->ap.arch[i]);
+	seq_putc(m, '\n');
+	return 0;
+}
+
+static const struct seq_operations target_times_sops = {
+	.start = target_times_start, .next = target_times_next,
+	.stop = target_times_stop, .show = target_times_show,
+};
+DEFINE_SEQ_ATTRIBUTE(target_times);
+
+static void *target_roles_start(struct seq_file *m, loff_t *pos)
+{
+	struct boot_role_wait *rows = m->private;
+
+	if (!*pos)
+		return SEQ_START_TOKEN;
+	return *pos <= (u64)nr_cpu_ids * wait_roles_per_cpu ? &rows[*pos - 1] : NULL;
+}
+
+static void *target_roles_next(struct seq_file *m, void *v, loff_t *pos)
+{
+	++*pos;
+	return target_roles_start(m, pos);
+}
+
+static int target_roles_show(struct seq_file *m, void *v)
+{
+	struct boot_role_wait *r = v, *rows = m->private;
+	u64 base = target_times_origin;
+
+	if (v == SEQ_START_TOKEN) {
+		seq_puts(m, "cpu,slot,role,begin_ns,end_ns,runtime_ns,clone_begin_ns,clone_end_ns,");
+		seq_puts(m, "join_begin_ns,join_end_ns,park_begin_ns,park_end_ns,stock_request_ns,");
+		seq_puts(m, "stock_locked_ns,refill_begin_ns,refill_end_ns\n");
+		return 0;
+	}
+	if (!r->name)
+		return 0;
+	seq_printf(m, "%zu,%zu,", (size_t)(r - rows) / wait_roles_per_cpu,
+		   (size_t)(r - rows) % wait_roles_per_cpu);
+	seq_escape(m, r->name, ",\n\r\\");
+	target_times_span(m, base, r->begin);
+	target_times_span(m, base, r->end);
+	seq_printf(m, ",%llu", r->runtime);
+	target_times_span(m, base, r->clone_begin);
+	target_times_span(m, base, r->clone_end);
+	target_times_span(m, base, r->join_begin);
+	target_times_span(m, base, r->join_end);
+	target_times_span(m, base, r->park_begin);
+	target_times_span(m, base, r->park_end);
+	target_times_span(m, base, r->stock_request);
+	target_times_span(m, base, r->stock_locked);
+	target_times_span(m, base, r->refill_begin);
+	target_times_span(m, base, r->refill_end);
+	seq_putc(m, '\n');
+	return 0;
+}
+
+static const struct seq_operations target_roles_sops = {
+	.start = target_roles_start, .next = target_roles_next,
+	.stop = target_times_stop, .show = target_roles_show,
+};
+DEFINE_SEQ_ATTRIBUTE(target_roles);
+
+static int __init target_times_publish(void)
+{
+	struct dentry *file;
+
+	if (!saved_target_times)
+		return 0;
+	file = debugfs_create_file("cpuhp_target_times", 0400, NULL,
+				   saved_target_times, &target_times_fops);
+	if (IS_ERR(file)) {
+		pr_warn("CPUHP target times unavailable: debugfs: %pe\n", file);
+		kvfree(saved_target_times);
+		kvfree(saved_role_waits);
+		return PTR_ERR(file);
+	}
+	file = debugfs_create_file("cpuhp_target_roles", 0400, NULL,
+				   saved_role_waits, &target_roles_fops);
+	if (IS_ERR(file)) {
+		pr_warn("CPUHP target role diagnostics unavailable: debugfs: %pe\n", file);
+		kvfree(saved_role_waits);
+		return PTR_ERR(file);
+	}
+	return 0;
+}
+late_initcall(target_times_publish);
+
 static void __init owner_finish_bulk(struct boot_owner *b, const struct cpumask *intended)
 {
 	unsigned int preps = 0, installs = 0, threads = 0, groups = 0, workers = 0, scalar = 0;
+	unsigned int priority_claims = 0, seed_full = 0;
 	unsigned int cpu, main = 0;
 	bool valid = true;
 
 	for_each_cpu(cpu, intended) {
 		struct boot_owner_target *t = &b->targets[cpu];
 		struct boot_prep_assets *a = &b->ctx->stages[cpu].assets;
+		struct boot_owner_shard *s = &b->shards[t->shard];
+
+		if (s->node_seed == t) {
+			priority_claims += s->seed_prioritized;
+			seed_full += t->full;
+		}
+		if (b->times) {
+			struct boot_target_times *r = &b->times[cpu];
+
+			r->node = t->shard;
+			WRITE_ONCE(per_cpu(cpuhp_state, cpu).boot_cost, NULL);
+			boot_idle_get_wait(cpu, &r->idle_work);
+			r->parent = t->parent < nr_cpu_ids ? (int)t->parent : -1;
+			r->smt_seed = cpu == b->seed_cpu;
+			r->node_seed = s->node_seed == t;
+			r->builder = r->build ? (int)b->ahead[cpu].producer_cpu : -1;
+			r->preparer = r->formal ? (int)b->ctx->stages[cpu].owner : -1;
+			r->sender = t->claimed ? (int)t->owner : -1;
+			r->ready = t->runnable_stamp;
+			r->claim = t->claim_stamp;
+			r->kick = t->kick_stamp;
+			r->full = t->full_stamp;
+			r->status = t->full ? "full" : t->ap_failed ? "ap-failed" :
+				    t->pre_failed ? "pre-failed" : "not-launched";
+		}
 
 		preps += b->ahead[cpu].assets.catalogue_preps + a->catalogue_preps;
 		installs += a->catalogue_installs;
@@ -6266,6 +6732,16 @@ static void __init owner_finish_bulk(struct boot_owner *b, const struct cpumask 
 	}
 	if (valid)
 		bulk_wave.targets = main;
+	/* All writers have joined. Only the value snapshot survives init. */
+	saved_target_times = b->times;
+	b->times = NULL;
+	if (saved_target_times) {
+		saved_role_waits = b->roles;
+		b->roles = NULL;
+	}
+	if (numa_seed_requested)
+		pr_info("CPUHP NUMA seeds: selected=%u priority_claims=%u full=%u\n",
+			b->nr_node_seeds, priority_claims, seed_full);
 	pr_info("CPUHP bulk roles: version=1 targets=%u snapshots=1 catalogue_preps=%u catalogue_installs=%u installed_threads=%u attach_groups=%u attached_workers=%u scalar_groups=%u\n",
 		cpumask_weight(intended), preps, installs, threads, groups, workers, scalar);
 }
@@ -6274,6 +6750,8 @@ static void __init owner_free(struct boot_owner *b)
 {
 	if (!b)
 		return;
+	kvfree(b->roles);
+	kvfree(b->times);
 	kfree(b->catalogue);
 	kfree(b->ahead);
 	kfree(b->targets);
@@ -6529,6 +7007,8 @@ static bool __init onekick_boot(struct boot_ready *ctx, unsigned int max_cpus)
 	bool handled = false;
 	bool direct = elastic_direct_setup();
 
+	if ((numa_seed_requested || target_times_requested) && !bulk_prepare_requested)
+		pr_info("CPUHP NUMA seeds/target times not enabled: need cpuhp.bulk_prepare=1\n");
 	if (bulk_prepare_requested && !early_prepare_requested)
 		return onekick_decline("bulk preparation requires early PREPARE");
 	if (early_prepare_requested &&
@@ -6730,12 +7210,13 @@ static bool __init onekick_boot(struct boot_ready *ctx, unsigned int max_cpus)
 		if (bulk_prepare_requested) {
 			struct boot_owner *b = run->owner;
 			struct smpboot_catalogue *c;
+			unsigned int nr_roles;
 
 			if (!b->permanent) {
 				onekick_decline("bulk smpboot roles are not boot-static");
 				goto unlock;
 			}
-			c = smpboot_snapshot_catalogue();
+			c = smpboot_snapshot_catalogue(&nr_roles);
 			if (IS_ERR(c)) {
 				pr_info("CPUHP bulk catalogue unavailable: %pe\n", c);
 				onekick_decline("parallel smpboot catalogue unavailable");
@@ -6749,6 +7230,7 @@ static bool __init onekick_boot(struct boot_ready *ctx, unsigned int max_cpus)
 				goto unlock;
 			}
 			b->catalogue = c;
+			owner_init_node_seeds(b, &intended, nr_roles);
 		}
 		WRITE_ONCE(owner_boot_active, true);
 		WRITE_ONCE(owner_episode_active, true);

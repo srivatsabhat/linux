@@ -201,6 +201,7 @@ struct boot_bulk_request {
 	unsigned int cpu;
 	bool idle;
 	struct boot_bulk_epoch *epoch;
+	struct boot_role_wait *wait;
 };
 
 #ifdef HAVE_BOOT_BULK_FORK
@@ -444,7 +445,11 @@ boot_bulk_get_task(struct boot_bulk_request *req, int node)
 	}
 
 	/* The refiller fills an empty stock; forks never run under either lock. */
+	if (req->wait)
+		req->wait->stock_request = boot_wait_clock();
 	scoped_guard(mutex, &stock->refill) {
+		if (req->wait)
+			req->wait->stock_locked = boot_wait_clock();
 		scoped_guard(spinlock, &stock->lock) {
 			if (stock->nr) {
 				req->epoch = epoch;
@@ -452,8 +457,12 @@ boot_bulk_get_task(struct boot_bulk_request *req, int node)
 			}
 		}
 		stock->stats.refills++;
+		if (req->wait)
+			req->wait->refill_begin = boot_wait_clock();
 		nr = kmem_cache_alloc_local_bulk(task_struct_cachep, GFP_KERNEL, node,
 						 epoch->quantum, stock->objects);
+		if (req->wait)
+			req->wait->refill_end = boot_wait_clock();
 		if (!nr)
 			goto miss;
 		guard(spinlock)(&stock->lock);
@@ -3279,9 +3288,9 @@ pid_t kernel_thread(int (*fn)(void *), void *arg, const char *name,
 
 #ifdef HAVE_BOOT_BULK_FORK
 pid_t kernel_thread_boot(int (*fn)(void *), void *arg, const char *name,
-			 unsigned long flags, unsigned int cpu)
+			 unsigned long flags, unsigned int cpu, struct boot_role_wait *wait)
 {
-	struct boot_bulk_request bulk = { .cpu = cpu };
+	struct boot_bulk_request bulk = { .cpu = cpu, .wait = wait };
 
 	return kernel_thread_internal(fn, arg, name, flags, &bulk);
 }

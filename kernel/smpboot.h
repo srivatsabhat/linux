@@ -32,7 +32,9 @@ static inline void cpuhp_secondary_wave_report(u64 entry, u64 end, const char *c
 bool __init boot_idle_helpers_enabled(void);
 int __init boot_idle_prepare_cpu(unsigned int cpu);
 /* Called by the enlisted FULL CPUHP actor, with exclusive ownership of cpu. */
-int __init boot_idle_prepare_helper(unsigned int cpu, unsigned int actor_cpu);
+int __init boot_idle_prepare_helper(unsigned int cpu, unsigned int actor_cpu,
+				    struct boot_idle_wait *wait);
+void __init boot_idle_get_wait(unsigned int cpu, struct boot_idle_wait *wait);
 void __init boot_idle_fallback(void);
 void __init boot_idle_finish(void);
 void __init boot_idle_launch_stamps(u64 first_kick, u64 first_full);
@@ -44,10 +46,12 @@ struct task_struct * __init fork_idle_helper(int cpu, struct task_struct *leader
 #else
 static inline bool boot_idle_helpers_enabled(void) { return false; }
 static inline int boot_idle_prepare_cpu(unsigned int cpu) { return 0; }
-static inline int boot_idle_prepare_helper(unsigned int cpu, unsigned int actor_cpu)
+static inline int boot_idle_prepare_helper(unsigned int cpu, unsigned int actor_cpu,
+					   struct boot_idle_wait *wait)
 {
 	return -EOPNOTSUPP;
 }
+static inline void boot_idle_get_wait(unsigned int cpu, struct boot_idle_wait *wait) { }
 static inline void boot_idle_fallback(void) { }
 static inline void boot_idle_finish(void) { }
 static inline void boot_idle_launch_stamps(u64 first_kick, u64 first_full) { }

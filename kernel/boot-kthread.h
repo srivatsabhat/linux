@@ -14,6 +14,7 @@ enum boot_kthread_edge {
 /* A boot stage owns one slot per request; no shared ticket or pointer ID. */
 struct boot_kthread_key {
 	unsigned int target, kind, slot;
+	struct boot_role_wait *wait;
 };
 
 static inline void boot_kthread_mark(const struct boot_kthread_key *key,

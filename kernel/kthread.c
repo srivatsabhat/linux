@@ -1685,12 +1685,17 @@ static void create_kthread(struct kthread_create_info *create)
 	current->pref_node_fork = create->node;
 #endif
 	/* We want our own signal handler (we take no signals by default). */
+	if (key.wait)
+		key.wait->clone_begin = boot_wait_clock();
 #ifdef HAVE_BOOT_BULK_FORK
 	if (create->bulk_direct)
-		pid = kernel_thread_boot(kthread, create, create->full_name, flags, key.target);
+		pid = kernel_thread_boot(kthread, create, create->full_name, flags,
+					 key.target, key.wait);
 	else
 #endif
 		pid = kernel_thread(kthread, create, create->full_name, flags);
+	if (key.wait)
+		key.wait->clone_end = boot_wait_clock();
 	boot_kthread_mark(&key, BKT_CLONED, max(pid, 0), min(pid, 0));
 	if (creator)
 		trace_boot_kthread_request(&sample, BCR_FORK, max(pid, 0), 0,
@@ -1754,6 +1759,8 @@ struct task_struct *__kthread_create_on_node(int (*threadfn)(void *data),
 		wake_up_process(kthreadd_task);
 	}
 wait:
+	if (key && key->wait)
+		key->wait->join_begin = boot_wait_clock();
 	/*
 	 * Wait for completion in killable state, for I might be chosen by
 	 * the OOM killer while kthreadd is trying to allocate memory for
@@ -1774,6 +1781,8 @@ wait:
 		wait_for_completion(&done);
 	}
 	task = create->result;
+	if (key && key->wait)
+		key->wait->join_end = boot_wait_clock();
 free_create:
 	kfree(create);
 	return task;

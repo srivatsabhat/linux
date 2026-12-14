@@ -1086,6 +1086,35 @@ Kernel parameters
 			after it acquires a task object. Exercise the normal fork
 			unwind and later ordinary CPU hotplug. Default: disabled.
 
+	cpuhp.numa_seed=	[X86-64,EARLY] With admitted cpuhp.bulk_prepare=1,
+			prioritize building the first selected primary's thread
+			bundle on behalf of each additional NUMA node. Do not
+			change the CPU selection or the first SMT kick. Any
+			online helper can take the job. Ready kicks still take
+			precedence; no node waits at a barrier. Default: off.
+
+	cpuhp.target_times=	[X86-64,EARLY] With admitted cpuhp.bulk_prepare=1,
+			DEBUG_FS and a working cpuhp.smp_clock, retain per-target
+			boot milestones. After boot, read cpuhp_target_times in
+			debugfs for a CSV snapshot. Timestamps are nanoseconds
+			since smp_init entry. The *_to_* columns are elapsed
+			times. Idle construction, formal preparation, AP entry,
+			ONLINE_IDLE handoff and hotplug-thread entry are distinct.
+			Callback totals and the slowest state are per target and
+			phase; multi-instance callbacks are grouped by state.
+			cpuhp_target_roles gives each staged thread's fork,
+			child completion wait, park, task-cache refill mutex
+			and allocation spans, plus its builder's scheduled CPU
+			time. Nested spans are not additional wall time.
+			The target table separates CPU-info lock acquisition from
+			ownership in identification and delay calibration, as well
+			as the TSC check and sparse IRQ/vector lock acquisition.
+			Empty times mean no such edge, not zero latency.
+			CPU, builder, preparer and sender are guest logical CPU
+			IDs (-1 means not applicable). Data covers the boot CPU
+			and selected targets only, not subsequent runtime hotplug.
+			No per-target printing during boot. Default: off.
+
 	cpuhp.ctrlprep=	[X86-64,EARLY] With cpuhp.onekick=1 and stageflow off,
 			let a fully online helper run the audited control-side
 			PREPARE callbacks for its assigned offline target. The

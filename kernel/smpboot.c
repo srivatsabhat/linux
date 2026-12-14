@@ -139,6 +139,7 @@ struct boot_idle_helper {
 struct boot_idle_job {
 	struct list_head node;
 	struct completion done;
+	struct boot_idle_wait *wait;
 	unsigned int target, actor;
 	int error;
 };
@@ -379,6 +380,8 @@ static int __init boot_idle_helper_thread(void *arg)
 		scoped_guard(mutex, &boot_idle_helpers_lock) {
 			job = list_first_entry_or_null(&boot_idle.jobs, struct boot_idle_job, node);
 			if (job) {
+				if (job->wait)
+					job->wait->picked = smp_boot_stamp();
 				list_del(&job->node);
 				WRITE_ONCE(boot_idle.queued, boot_idle.queued - 1);
 				boot_idle.available--;
@@ -535,9 +538,10 @@ int __init boot_idle_prepare_cpu(unsigned int cpu)
 }
 
 /* The caller owns the job and keeps the CPU writer pinned until it returns. */
-int __init boot_idle_prepare_helper(unsigned int cpu, unsigned int actor_cpu)
+int __init boot_idle_prepare_helper(unsigned int cpu, unsigned int actor_cpu,
+				    struct boot_idle_wait *wait)
 {
-	struct boot_idle_job job = { .target = cpu, .actor = actor_cpu };
+	struct boot_idle_job job = { .target = cpu, .actor = actor_cpu, .wait = wait };
 	int ret;
 
 	if (!boot_idle_helpers_enabled())
@@ -560,6 +564,8 @@ int __init boot_idle_prepare_helper(unsigned int cpu, unsigned int actor_cpu)
 			ret = -ESHUTDOWN;
 			goto failed;
 		}
+		if (wait)
+			wait->posted = smp_boot_stamp();
 		list_add_tail(&job.node, &boot_idle.jobs);
 		WRITE_ONCE(boot_idle.queued, boot_idle.queued + 1);
 		WRITE_ONCE(boot_idle.outstanding, boot_idle.outstanding + 1);
@@ -572,6 +578,15 @@ int __init boot_idle_prepare_helper(unsigned int cpu, unsigned int actor_cpu)
 failed:
 	atomic_inc(&boot_idle.helper_failures);
 	return ret;
+}
+
+void __init boot_idle_get_wait(unsigned int cpu, struct boot_idle_wait *wait)
+{
+	struct boot_idle_target *t = &boot_idle.targets[cpu];
+
+	wait->begin = t->start;
+	wait->end = t->end;
+	wait->creator = t->start ? (int)t->creator : -1;
 }
 
 void __init boot_idle_finish(void)
@@ -801,7 +816,7 @@ unsigned long __init smpboot_elastic_generation(void)
 	return smpboot_catalogue_generation;
 }
 
-struct smpboot_catalogue *__init smpboot_snapshot_catalogue(void)
+struct smpboot_catalogue *__init smpboot_snapshot_catalogue(unsigned int *roles)
 {
 	struct smpboot_catalogue *c;
 	struct smp_hotplug_thread *ht;
@@ -823,6 +838,7 @@ struct smpboot_catalogue *__init smpboot_snapshot_catalogue(void)
 		}
 		c->roles[i++] = ht;
 	}
+	*roles = c->count;
 	return c;
 }
 #else
@@ -970,7 +986,11 @@ smpboot_alloc_thread(struct smp_hotplug_thread *ht, unsigned int cpu,
 	 */
 	get_task_struct(tsk);
 	boot_kthread_mark(key, BKT_PARK_BEGIN, task_pid_nr(tsk), 0);
+	if (key && key->wait)
+		key->wait->park_begin = boot_wait_clock();
 	ret = kthread_park(tsk);
+	if (key && key->wait)
+		key->wait->park_end = boot_wait_clock();
 	boot_kthread_mark(key, BKT_PARK_END, task_pid_nr(tsk), ret);
 	if (ret) {
 		smpboot_stop_unpublished(tsk);
@@ -1005,7 +1025,10 @@ static int __init smpboot_prefetch_catalogue(unsigned int cpu, struct boot_prep_
 			return -ENOMEM;
 		p->ht = ht;
 		p->slot = ++key.slot;
+		key.wait = a->role_waits ? &a->role_waits[i] : NULL;
+		boot_role_begin(key.wait, ht->thread_comm);
 		p->tsk = smpboot_alloc_thread(ht, cpu, &key);
+		boot_role_end(key.wait);
 		if (IS_ERR(p->tsk)) {
 			int ret = PTR_ERR(p->tsk);
 

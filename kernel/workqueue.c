@@ -7012,7 +7012,11 @@ int __init wq_prefetch_cpu(unsigned int cpu, struct boot_prep_assets *a)
 		 * Name the first worker, but don't reserve its ID or touch
 		 * the pool. PREPARE will check that ID 0 is still available.
 		 */
+		if (a->role_waits)
+			key.wait = &a->role_waits[a->nr_smp_roles + key.slot - 1];
+		boot_role_begin(key.wait, key.slot == 1 ? "worker-normal" : "worker-highpri");
 		worker = alloc_pool_worker(pool, 0, true, a->tag_kthreads ? &key : NULL);
+		boot_role_end(key.wait);
 		if (!worker) {
 			ret = -ENOMEM;
 			continue;

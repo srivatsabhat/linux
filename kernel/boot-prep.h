@@ -10,6 +10,18 @@ void __init smp_boot_row_span(bool watchdog, u64 start, u64 end);
 
 struct smpboot_catalogue;
 
+struct boot_role_wait {
+	const char *name;
+	u64 begin, end, runtime;
+	u64 clone_begin, clone_end, join_begin, join_end, park_begin, park_end;
+	u64 stock_request, stock_locked, refill_begin, refill_end;
+};
+
+struct boot_idle_wait {
+	u64 posted, picked, begin, end;
+	int creator;
+};
+
 struct boot_prep_assets {
 	struct list_head threads;
 	struct list_head buffers;
@@ -18,6 +30,8 @@ struct boot_prep_assets {
 	unsigned int nthreads, nbuffers, nworkers, ncsd;
 	unsigned int nhandoff_threads, nhandoff_workers, nmiss_threads, nmiss_workers;
 	const struct smpboot_catalogue *catalogue;
+	struct boot_role_wait *role_waits;
+	unsigned int nr_smp_roles;
 	unsigned int catalogue_preps, catalogue_installs, installed_threads;
 	unsigned int attach_groups, attached_workers, scalar_groups;
 	bool tag_kthreads, audit_kthread_handoff, writer_pinned_roles;
@@ -26,7 +40,10 @@ struct boot_prep_assets {
 #if defined(CONFIG_HOTPLUG_PARALLEL) && defined(CONFIG_X86_64) && \
 	defined(CONFIG_HOTPLUG_CPU) && defined(CONFIG_HOTPLUG_CORE_SYNC_FULL)
 #define HAVE_CPUHP_BOOT_PREFETCH
-struct smpboot_catalogue *__init smpboot_snapshot_catalogue(void);
+struct smpboot_catalogue *__init smpboot_snapshot_catalogue(unsigned int *roles);
+u64 boot_wait_clock(void);
+void __init boot_role_begin(struct boot_role_wait *r, const char *name);
+void __init boot_role_end(struct boot_role_wait *r);
 bool __init boot_elastic_fork_enter(unsigned int cpu);
 void __init boot_elastic_fork_leave(unsigned int cpu);
 bool boot_kthread_elastic_mode(void);
@@ -49,6 +66,7 @@ void __init trace_rb_prefetch_cpu(unsigned int cpu, struct hlist_node *node, uns
 void __init trace_rb_discard_prefetch(struct boot_prep_assets *a);
 #endif
 #else
+static inline u64 boot_wait_clock(void) { return 0; }
 static inline struct boot_prep_assets *cpuhp_boot_assets(unsigned int cpu) { return NULL; }
 static inline bool cpuhp_boot_wd_guard(unsigned int cpu) { return false; }
 #endif
