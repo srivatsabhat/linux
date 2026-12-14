@@ -1321,7 +1321,7 @@ static void rcu_preempt_boost_start_gp(struct rcu_node *rnp)
  * Create an RCU-boost kthread for the specified node if one does not
  * already exist.  We only create this kthread for preemptible RCU.
  */
-static void rcu_spawn_one_boost_kthread(struct rcu_node *rnp)
+static void rcu_spawn_one_boost_kthread(struct rcu_node *rnp, struct boot_rcu_worker *w)
 {
 	unsigned long flags;
 	int rnp_index = rnp - rcu_get_root();
@@ -1331,8 +1331,7 @@ static void rcu_spawn_one_boost_kthread(struct rcu_node *rnp)
 	if (rnp->boost_kthread_task)
 		return;
 
-	t = kthread_create(rcu_boost_kthread, (void *)rnp,
-			   "rcub/%d", rnp_index);
+	t = boot_rcu_create(w, rcu_boost_kthread, rnp, "rcub/%d", rnp_index);
 	if (WARN_ON_ONCE(IS_ERR(t)))
 		return;
 
@@ -1344,6 +1343,8 @@ static void rcu_spawn_one_boost_kthread(struct rcu_node *rnp)
 	sched_setscheduler_nocheck(t, SCHED_FIFO, &sp);
 	rcu_thread_affine_rnp(t, rnp);
 	wake_up_process(t); /* get to TASK_INTERRUPTIBLE quickly. */
+	if (w)
+		w->end = boot_wait_clock();
 }
 
 #ifdef CONFIG_RCU_TORTURE_TEST
@@ -1393,7 +1394,7 @@ static void rcu_preempt_boost_start_gp(struct rcu_node *rnp)
 {
 }
 
-static void rcu_spawn_one_boost_kthread(struct rcu_node *rnp)
+static void rcu_spawn_one_boost_kthread(struct rcu_node *rnp, struct boot_rcu_worker *w)
 {
 }
 

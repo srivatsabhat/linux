@@ -66,6 +66,7 @@
 #include <linux/context_tracking.h>
 #include <trace/events/cpuhp.h>
 #include "../time/tick-internal.h"
+#include "../boot-rcu.h"
 
 #include "tree.h"
 #include "rcu.h"
@@ -4253,7 +4254,7 @@ static void rcu_thread_affine_rnp(struct task_struct *t, struct rcu_node *rnp)
 
 struct kthread_worker *rcu_exp_gp_kworker;
 
-static void rcu_spawn_exp_par_gp_kworker(struct rcu_node *rnp)
+static void rcu_spawn_exp_par_gp_kworker(struct rcu_node *rnp, struct boot_rcu_worker *w)
 {
 	struct kthread_worker *kworker;
 	const char *name = "rcu_exp_par_gp_kthread_worker/%d";
@@ -4263,7 +4264,7 @@ static void rcu_spawn_exp_par_gp_kworker(struct rcu_node *rnp)
 	if (rnp->exp_kworker)
 		return;
 
-	kworker = kthread_create_worker(0, name, rnp_index);
+	kworker = boot_rcu_create_worker(w, name, rnp_index);
 	if (IS_ERR_OR_NULL(kworker)) {
 		pr_err("Failed to create par gp kworker on %d/%d\n",
 		       rnp->grplo, rnp->grphi);
@@ -4276,6 +4277,8 @@ static void rcu_spawn_exp_par_gp_kworker(struct rcu_node *rnp)
 
 	rcu_thread_affine_rnp(kworker->task, rnp);
 	wake_up_process(kworker->task);
+	if (w)
+		w->end = boot_wait_clock();
 }
 
 static void __init rcu_start_exp_gp_kworker(void)
@@ -4318,7 +4321,8 @@ static void rcu_owner_node_trace(struct rcu_node *rnp, unsigned int cpu,
 	trace_rcu_owner_node(cpu, rnp - rcu_get_root(), edge, workers, shared, ready);
 }
 
-static void rcu_spawn_rnp_kthreads(struct rcu_node *rnp, unsigned int cpu)
+static void rcu_spawn_rnp_kthreads(struct rcu_node *rnp, unsigned int cpu,
+				   struct boot_rcu_cost *cost)
 {
 	bool shared;
 
@@ -4328,28 +4332,37 @@ static void rcu_spawn_rnp_kthreads(struct rcu_node *rnp, unsigned int cpu)
 	shared = cpuhp_owner_shared() && cpuhp_in_boot_cohort(cpu);
 	/* Pairs with completion publication below, after both workers are set up. */
 	if (shared && smp_load_acquire(&rnp->kthread_setup_done)) {
+		if (cost)
+			cost->path = BR_REUSE;
 		rcu_owner_node_trace(rnp, cpu, "reuse", shared);
 		return;
 	}
 
 	rcu_owner_node_trace(rnp, cpu, "wait", shared);
+	boot_rcu_mark(cost, BR_MUTEX_WANT);
 	mutex_lock(&rnp->kthread_mutex);
+	boot_rcu_mark(cost, BR_MUTEX_LOCK);
 	rcu_owner_node_trace(rnp, cpu, "locked", shared);
 	if (!shared || !READ_ONCE(rnp->kthread_setup_done)) {
+		if (cost)
+			cost->path = BR_SETUP;
 		rcu_owner_node_trace(rnp, cpu, "boost_begin", shared);
-		rcu_spawn_one_boost_kthread(rnp);
+		rcu_spawn_one_boost_kthread(rnp, cost ? &cost->work[BR_BOOST] : NULL);
 		rcu_owner_node_trace(rnp, cpu, "boost_end", shared);
 		rcu_owner_node_trace(rnp, cpu, "exp_begin", shared);
-		rcu_spawn_exp_par_gp_kworker(rnp);
+		rcu_spawn_exp_par_gp_kworker(rnp, cost ? &cost->work[BR_EXP] : NULL);
 		rcu_owner_node_trace(rnp, cpu, "exp_end", shared);
 		if (rcu_rnp_kthreads_ready(rnp)) {
 			/* Publish setup to owners bypassing the node mutex. */
 			smp_store_release(&rnp->kthread_setup_done, true);
 		}
 	} else {
+		if (cost)
+			cost->path = BR_LOCKED_REUSE;
 		rcu_owner_node_trace(rnp, cpu, "reuse_locked", shared);
 	}
 	rcu_owner_node_trace(rnp, cpu, "unlock", shared);
+	boot_rcu_mark(cost, BR_MUTEX_DONE);
 	mutex_unlock(&rnp->kthread_mutex);
 	rcu_owner_node_trace(rnp, cpu, "unlocked", shared);
 }
@@ -4366,17 +4379,26 @@ static void rcu_spawn_rnp_kthreads(struct rcu_node *rnp, unsigned int cpu)
  */
 int rcutree_prepare_cpu(unsigned int cpu)
 {
+	struct boot_rcu_cost *cost = boot_rcu_slot(cpu);
 	unsigned long flags;
 	struct context_tracking *ct = per_cpu_ptr(&context_tracking, cpu);
 	struct rcu_data *rdp = per_cpu_ptr(&rcu_data, cpu);
 	struct rcu_node *rnp = rcu_get_root();
 
+	boot_rcu_mark(cost, BR_BEGIN);
+	if (cost) {
+		cost->leaf = rdp->mynode - rnp;
+		cost->group = -1;
+	}
 	/* Set up local state, ensuring consistent view of global state. */
+	boot_rcu_mark(cost, BR_ROOT_WANT);
 	raw_spin_lock_irqsave_rcu_node(rnp, flags);
+	boot_rcu_mark(cost, BR_ROOT_LOCK);
 	rdp->qlen_last_fqs_check = 0;
 	rdp->n_force_qs_snap = READ_ONCE(rcu_state.n_force_qs);
 	rdp->blimit = blimit;
 	ct->nesting = 1;	/* CPU not up, no tearing. */
+	boot_rcu_mark(cost, BR_ROOT_DONE);
 	raw_spin_unlock_rcu_node(rnp);		/* irqs remain disabled. */
 
 	/*
@@ -4392,7 +4414,9 @@ int rcutree_prepare_cpu(unsigned int cpu)
 	 * of the next grace period.
 	 */
 	rnp = rdp->mynode;
+	boot_rcu_mark(cost, BR_LEAF_WANT);
 	raw_spin_lock_rcu_node(rnp);		/* irqs already disabled. */
+	boot_rcu_mark(cost, BR_LEAF_LOCK);
 	rdp->gp_seq = READ_ONCE(rnp->gp_seq);
 	rdp->gp_seq_needed = rdp->gp_seq;
 	rdp->cpu_no_qs.b.norm = true;
@@ -4401,16 +4425,20 @@ int rcutree_prepare_cpu(unsigned int cpu)
 	rdp->rcu_iw = IRQ_WORK_INIT_HARD(rcu_iw_handler);
 	rdp->rcu_iw_gp_seq = rdp->gp_seq - 1;
 	trace_rcu_grace_period(rcu_state.name, rdp->gp_seq, TPS("cpuonl"));
+	boot_rcu_mark(cost, BR_LEAF_DONE);
 	raw_spin_unlock_irqrestore_rcu_node(rnp, flags);
 
 	rcu_preempt_deferred_qs_init(rdp);
 	trace_cpuhp_prep_cost(cpu, 2, true);
-	rcu_spawn_rnp_kthreads(rnp, cpu);
+	rcu_spawn_rnp_kthreads(rnp, cpu, cost);
 	trace_cpuhp_prep_cost(cpu, 2, false);
 	trace_cpuhp_prep_cost(cpu, 3, true);
-	rcu_spawn_cpu_nocb_kthread(cpu);
+	boot_rcu_mark(cost, BR_NOCB_BEGIN);
+	rcu_spawn_cpu_nocb_kthread(cpu, cost);
+	boot_rcu_mark(cost, BR_NOCB_END);
 	trace_cpuhp_prep_cost(cpu, 3, false);
 	atomic_inc(&rcu_state.n_online_cpus);
+	boot_rcu_mark(cost, BR_END);
 
 	return 0;
 }
@@ -4734,8 +4762,8 @@ static int __init rcu_spawn_gp_kthread(void)
 	 * Those kthreads couldn't be created on rcu_init() -> rcutree_prepare_cpu()
 	 * due to rcu_scheduler_fully_active.
 	 */
-	rcu_spawn_cpu_nocb_kthread(smp_processor_id());
-	rcu_spawn_rnp_kthreads(rdp->mynode, smp_processor_id());
+	rcu_spawn_cpu_nocb_kthread(smp_processor_id(), NULL);
+	rcu_spawn_rnp_kthreads(rdp->mynode, smp_processor_id(), NULL);
 	rcu_spawn_core_kthreads();
 	/* Create kthread worker for expedited GPs */
 	rcu_start_exp_gp_kworker();

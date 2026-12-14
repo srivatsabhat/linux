@@ -1429,9 +1429,11 @@ static void __init rcu_boot_init_nocb_percpu_data(struct rcu_data *rdp)
  * rcuo CB kthread, spawn it.  Additionally, if the rcuo GP kthread
  * for this CPU's group has not yet been created, spawn it as well.
  */
-static void rcu_spawn_cpu_nocb_kthread(int cpu)
+static void rcu_spawn_cpu_nocb_kthread(int cpu, struct boot_rcu_cost *cost)
 {
 	struct rcu_data *rdp = per_cpu_ptr(&rcu_data, cpu);
+	struct boot_rcu_worker *gp = cost ? &cost->work[BR_NOCB_GP] : NULL;
+	struct boot_rcu_worker *cb = cost ? &cost->work[BR_NOCB_CB] : NULL;
 	struct rcu_data *rdp_gp;
 	struct task_struct *t;
 	struct sched_param sp;
@@ -1446,23 +1448,31 @@ static void rcu_spawn_cpu_nocb_kthread(int cpu)
 	/* If we didn't spawn the GP kthread first, reorganize! */
 	sp.sched_priority = kthread_prio;
 	rdp_gp = rdp->nocb_gp_rdp;
+	if (cost)
+		cost->group = rdp_gp->cpu;
+	boot_rcu_mark(cost, BR_GP_WANT);
 	mutex_lock(&rdp_gp->nocb_gp_kthread_mutex);
+	boot_rcu_mark(cost, BR_GP_LOCK);
 	if (!rdp_gp->nocb_gp_kthread) {
-		t = kthread_run(rcu_nocb_gp_kthread, rdp_gp,
-				"rcuog/%d", rdp_gp->cpu);
+		t = boot_rcu_create(gp, rcu_nocb_gp_kthread, rdp_gp, "rcuog/%d", rdp_gp->cpu);
+		if (!IS_ERR(t))
+			wake_up_process(t);
 		if (WARN_ONCE(IS_ERR(t), "%s: Could not start rcuo GP kthread, OOM is now expected behavior\n", __func__)) {
+			boot_rcu_mark(cost, BR_GP_DONE);
 			mutex_unlock(&rdp_gp->nocb_gp_kthread_mutex);
 			goto err;
 		}
 		WRITE_ONCE(rdp_gp->nocb_gp_kthread, t);
 		if (kthread_prio)
 			sched_setscheduler_nocheck(t, SCHED_FIFO, &sp);
+		if (gp)
+			gp->end = boot_wait_clock();
 	}
+	boot_rcu_mark(cost, BR_GP_DONE);
 	mutex_unlock(&rdp_gp->nocb_gp_kthread_mutex);
 
 	/* Spawn the kthread for this CPU. */
-	t = kthread_create(rcu_nocb_cb_kthread, rdp,
-			   "rcuo%c/%d", rcu_state.abbr, cpu);
+	t = boot_rcu_create(cb, rcu_nocb_cb_kthread, rdp, "rcuo%c/%d", rcu_state.abbr, cpu);
 	if (WARN_ONCE(IS_ERR(t), "%s: Could not start rcuo CB kthread, OOM is now expected behavior\n", __func__))
 		goto err;
 
@@ -1476,6 +1486,8 @@ static void rcu_spawn_cpu_nocb_kthread(int cpu)
 
 	WRITE_ONCE(rdp->nocb_cb_kthread, t);
 	WRITE_ONCE(rdp->nocb_gp_kthread, rdp_gp->nocb_gp_kthread);
+	if (cb)
+		cb->end = boot_wait_clock();
 	return;
 
 err:
@@ -1761,7 +1773,7 @@ static bool do_nocb_deferred_wakeup(struct rcu_data *rdp)
 	return false;
 }
 
-static void rcu_spawn_cpu_nocb_kthread(int cpu)
+static void rcu_spawn_cpu_nocb_kthread(int cpu, struct boot_rcu_cost *cost)
 {
 }
 

@@ -77,6 +77,7 @@
 #include <asm/runtime-const.h>
 
 #include "cpu.h"
+#include "boot-cache.h"
 
 DEFINE_PER_CPU_READ_MOSTLY(struct cpuinfo_x86, cpu_info);
 EXPORT_PER_CPU_SYMBOL(cpu_info);
@@ -868,13 +869,15 @@ static void get_model_name(struct cpuinfo_x86 *c, struct x86_boot_identity *id)
 
 void cpu_detect_cache_sizes(struct cpuinfo_x86 *c)
 {
-	unsigned int n, dummy, ebx, ecx, edx, l2size;
+	struct x86_boot_cache *s = boot_cache_for(c);
+	unsigned int n, l2size;
+	struct cpuid_regs r;
 
 	n = c->extended_cpuid_level;
 
 	if (n >= 0x80000005) {
-		cpuid(0x80000005, &dummy, &ebx, &ecx, &edx);
-		c->x86_cache_size = (ecx>>24) + (edx>>24);
+		boot_cache_read(s, 0x80000005, 0, &r);
+		c->x86_cache_size = (r.ecx >> 24) + (r.edx >> 24);
 #ifdef CONFIG_X86_64
 		/* On K8 L1 TLB is inclusive, so don't count it */
 		c->x86_tlbsize = 0;
@@ -884,11 +887,11 @@ void cpu_detect_cache_sizes(struct cpuinfo_x86 *c)
 	if (n < 0x80000006)	/* Some chips just has a large L1. */
 		return;
 
-	cpuid(0x80000006, &dummy, &ebx, &ecx, &edx);
-	l2size = ecx >> 16;
+	boot_cache_read(s, 0x80000006, 0, &r);
+	l2size = r.ecx >> 16;
 
 #ifdef CONFIG_X86_64
-	c->x86_tlbsize += ((ebx >> 16) & 0xfff) + (ebx & 0xfff);
+	c->x86_tlbsize += ((r.ebx >> 16) & 0xfff) + (r.ebx & 0xfff);
 #else
 	/* do processor-specific cache resizing */
 	if (this_cpu->legacy_cache_size)
@@ -2091,6 +2094,7 @@ static void generic_identify(struct cpuinfo_x86 *c)
  */
 static void identify_cpu(struct cpuinfo_x86 *c)
 {
+	struct x86_boot_cache *cache;
 	int i;
 
 	c->loops_per_jiffy = loops_per_jiffy;
@@ -2118,6 +2122,7 @@ static void identify_cpu(struct cpuinfo_x86 *c)
 
 	generic_identify(c);
 
+	cache = x86_boot_cache_begin(c);
 	cpu_parse_topology(c);
 
 	if (this_cpu->c_identify)
@@ -2144,6 +2149,7 @@ static void identify_cpu(struct cpuinfo_x86 *c)
 	 */
 	if (this_cpu->c_init)
 		this_cpu->c_init(c);
+	boot_cache_end(cache);
 
 	bus_lock_init();
 

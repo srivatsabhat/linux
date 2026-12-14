@@ -8,6 +8,7 @@
 #include <asm/processor.h>
 
 #include "cpu.h"
+#include "boot-cache.h"
 
 static bool parse_8000_0008(struct topo_scan *tscan)
 {
@@ -80,7 +81,8 @@ static bool parse_8000_001e(struct topo_scan *tscan)
 	if (!boot_cpu_has(X86_FEATURE_TOPOEXT))
 		return false;
 
-	cpuid_read(0x8000001e, &leaf);
+	static_assert(sizeof(leaf) == sizeof(struct cpuid_regs));
+	boot_cache_read(boot_cache_for(tscan->c), 0x8000001e, 0, &leaf);
 
 	/*
 	 * If leaf 0xb/0x26 is available, then the APIC ID and the domain

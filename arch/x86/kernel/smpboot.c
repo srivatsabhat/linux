@@ -238,6 +238,13 @@ static void ap_starting(struct cpuhp_finish_sample *sample, u64 *waits)
 	cpuhp_start_mark(sample, ST_APIC);
 #ifdef HAVE_X86_BOOT_DISCOVERY
 	if (local) {
+		struct x86_pub_target *p = raw_cpu_read(x86_pub_target);
+
+		if (p->cache && p->cache->count.mode) {
+			cpuhp_ap_wait_mark(waits, AW_CACHE_BEGIN);
+			x86_boot_read_cache(p);
+			cpuhp_ap_wait_mark(waits, AW_CACHE_END);
+		}
 		cpuhp_ap_wait_mark(waits, AW_INFO_WANT);
 		raw_spin_lock(&boot_cpuinfo_lock);
 		cpuhp_ap_wait_mark(waits, AW_INFO_LOCK);

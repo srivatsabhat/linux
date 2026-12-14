@@ -1093,6 +1093,21 @@ Kernel parameters
 			online helper can take the job. Ready kicks still take
 			precedence; no node waits at a barrier. Default: off.
 
+	cpuhp.cpuinfo_split=	[X86-64,EARLY] With admitted cpuhp.bulk_prepare=1,
+			1: snapshot this AP's native AMD Family 17h or later
+			cache CPUID registers and extended topology identity
+			before requesting the CPU-info lock. Only substitute at
+			the original readers after a bounded complete scan and
+			a fresh in-lock identity and feature-policy check.
+			Canonicalization, sibling maps and calibration remain
+			serialized. No effect on ordinary hotplug. Default: 0.
+			With PROVE_LOCKING, verify rereads at every selected
+			site, returning live values. verify-fault corrupts one
+			private L1-size bit to exercise rejection and fallback.
+			The boot receipt counts actual private reads, additional
+			locked guard reads, locked original-site reads and reads
+			replaced; verified reads are not replacements.
+
 	cpuhp.target_times=	[X86-64,EARLY] With admitted cpuhp.bulk_prepare=1,
 			DEBUG_FS and a working cpuhp.smp_clock, retain per-target
 			boot milestones. After boot, read cpuhp_target_times in
@@ -1109,6 +1124,13 @@ Kernel parameters
 			The target table separates CPU-info lock acquisition from
 			ownership in identification and delay calibration, as well
 			as the TSC check and sparse IRQ/vector lock acquisition.
+			Additional columns record the private cache capture
+			outside that lock and RCU PREPARE: root/leaf spinlocks,
+			leaf worker mutex, optional nocb group lock and actual
+			boost/exp/nocb creation. Lock "done" is just before
+			unlock. Untagged worker request, kthreadd enqueue/pick,
+			child entry, return and setup end are separate; spans
+			are elapsed guest time, not scheduled CPU time.
 			Empty times mean no such edge, not zero latency.
 			CPU, builder, preparer and sender are guest logical CPU
 			IDs (-1 means not applicable). Data covers the boot CPU

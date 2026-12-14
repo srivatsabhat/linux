@@ -36,6 +36,7 @@
 #include "boot-bulk.h"
 #include "boot-kthread.h"
 #include "boot-prep.h"
+#include "boot-rcu.h"
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/boot_kthread_creators.h>
@@ -62,6 +63,10 @@ struct kthread_create_info
 	struct boot_creator_request_trace creator_trace;
 	bool supply_request;
 	bool bulk_direct;
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+	/* Request-owned until completion, including killable-wait cancellation. */
+	struct boot_fork_observation observed;
+#endif
 
 	/* Result passed back to kthread_create() from kthreadd. */
 	struct task_struct *result;
@@ -1596,6 +1601,10 @@ static int kthread(void *_create)
 	struct kthread *self;
 	int ret;
 
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+	if (create->observed.queued)
+		create->observed.child = boot_wait_clock();
+#endif
 	boot_kthread_mark(&create->boot_key, BKT_CHILD, task_pid_nr(current), 0);
 	self = to_kthread(current);
 	ret = boot_creator_child_setup(create);
@@ -1709,7 +1718,8 @@ struct task_struct *__kthread_create_on_node(int (*threadfn)(void *data),
 						    void *data, int node,
 						    const char namefmt[],
 						    va_list args,
-						    const struct boot_kthread_key *key)
+						    const struct boot_kthread_key *key,
+						    struct boot_fork_observation *observe)
 {
 	DECLARE_COMPLETION_ONSTACK(done);
 	struct task_struct *task;
@@ -1725,6 +1735,9 @@ struct task_struct *__kthread_create_on_node(int (*threadfn)(void *data),
 	create->supply_request = false;
 	create->bulk_direct = false;
 	create->done = &done;
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+	create->observed = (struct boot_fork_observation){};
+#endif
 	create->boot_key = key ? *key : (struct boot_kthread_key){};
 	create->full_name = kvasprintf(GFP_KERNEL, namefmt, args);
 	if (!create->full_name) {
@@ -1745,6 +1758,10 @@ struct task_struct *__kthread_create_on_node(int (*threadfn)(void *data),
 	if (!task) {
 		list_add_tail(&create->list, &kthread_create_list);
 		kthprio_enqueue(create);
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+		if (observe)
+			create->observed.queued = boot_wait_clock();
+#endif
 	}
 	boot_kthread_mark(key, BKT_ENQUEUE, 0, 0);
 	spin_unlock(&kthread_create_lock);
@@ -1781,6 +1798,10 @@ wait:
 		wait_for_completion(&done);
 	}
 	task = create->result;
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+	if (observe)
+		*observe = create->observed;
+#endif
 	if (key && key->wait)
 		key->wait->join_end = boot_wait_clock();
 free_create:
@@ -1820,7 +1841,7 @@ struct task_struct *kthread_create_on_node(int (*threadfn)(void *data),
 	va_list args;
 
 	va_start(args, namefmt);
-	task = __kthread_create_on_node(threadfn, data, node, namefmt, args, NULL);
+	task = __kthread_create_on_node(threadfn, data, node, namefmt, args, NULL, NULL);
 	va_end(args);
 
 	return task;
@@ -1835,7 +1856,7 @@ struct task_struct *boot_kthread_create_on_node(const struct boot_kthread_key *k
 	va_list args;
 
 	va_start(args, namefmt);
-	p = __kthread_create_on_node(fn, data, node, namefmt, args, key);
+	p = __kthread_create_on_node(fn, data, node, namefmt, args, key, NULL);
 	va_end(args);
 	if (key)
 		boot_kthread_mark(key, BKT_CREATED, IS_ERR(p) ? 0 : task_pid_nr(p),
@@ -2131,6 +2152,10 @@ int kthreadd(void *unused)
 			create = list_entry(kthread_create_list.next,
 					    struct kthread_create_info, list);
 			create = kthprio_pick(create);
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+			if (create->observed.queued)
+				create->observed.picked = boot_wait_clock();
+#endif
 			list_del_init(&create->list);
 			boot_kthread_mark(&create->boot_key, BKT_DEQUEUE, 0, 0);
 			spin_unlock(&kthread_create_lock);
@@ -2370,7 +2395,8 @@ EXPORT_SYMBOL_GPL(kthread_worker_fn);
 
 static __printf(3, 0) struct kthread_worker *
 __kthread_create_worker_on_node(unsigned int flags, int node,
-				const char namefmt[], va_list args)
+				const char namefmt[], va_list args,
+				struct boot_fork_observation *observe)
 {
 	struct kthread_worker *worker;
 	struct task_struct *task;
@@ -2382,7 +2408,7 @@ __kthread_create_worker_on_node(unsigned int flags, int node,
 	kthread_init_worker(worker);
 
 	task = __kthread_create_on_node(kthread_worker_fn, worker,
-					node, namefmt, args, NULL);
+					node, namefmt, args, NULL, observe);
 	if (IS_ERR(task))
 		goto fail_task;
 
@@ -2413,12 +2439,51 @@ kthread_create_worker_on_node(unsigned int flags, int node, const char namefmt[]
 	va_list args;
 
 	va_start(args, namefmt);
-	worker = __kthread_create_worker_on_node(flags, node, namefmt, args);
+	worker = __kthread_create_worker_on_node(flags, node, namefmt, args, NULL);
 	va_end(args);
 
 	return worker;
 }
 EXPORT_SYMBOL(kthread_create_worker_on_node);
+
+#ifdef HAVE_CPUHP_BOOT_PREFETCH
+/* Observe the ordinary untagged route; never supply a boot creator key. */
+struct task_struct *boot_rcu_create(struct boot_rcu_worker *w, int (*fn)(void *),
+				    void *data, const char *fmt, ...)
+{
+	struct task_struct *p;
+	va_list args;
+
+	va_start(args, fmt);
+	if (w)
+		w->begin = boot_wait_clock();
+	p = __kthread_create_on_node(fn, data, NUMA_NO_NODE, fmt, args, NULL,
+				     w ? &w->fork : NULL);
+	if (w) {
+		w->returned = boot_wait_clock();
+		w->error = PTR_ERR_OR_ZERO(p);
+	}
+	va_end(args);
+	return p;
+}
+
+struct kthread_worker *boot_rcu_create_worker(struct boot_rcu_worker *w, const char *fmt, ...)
+{
+	struct kthread_worker *worker;
+	va_list args;
+
+	va_start(args, fmt);
+	if (w)
+		w->begin = boot_wait_clock();
+	worker = __kthread_create_worker_on_node(0, NUMA_NO_NODE, fmt, args, w ? &w->fork : NULL);
+	if (w) {
+		w->returned = boot_wait_clock();
+		w->error = PTR_ERR_OR_ZERO(worker);
+	}
+	va_end(args);
+	return worker;
+}
+#endif
 
 /**
  * kthread_create_worker_on_cpu - create a kthread worker and bind it

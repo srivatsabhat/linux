@@ -54,6 +54,7 @@
 #include "smpboot.h"
 #include "boot-prep.h"
 #include "boot-bulk.h"
+#include "boot-rcu.h"
 
 #ifdef HAVE_CPUHP_BOOT_PREFETCH
 #include <asm/boot-discovery.h>
@@ -67,6 +68,7 @@ struct boot_callback_cost {
 struct boot_ap_cost {
 	u64 entry, handoff, thread;
 	u64 arch[AW_COUNT];
+	struct boot_rcu_cost rcu;
 	struct boot_callback_cost prep, starting, online;
 };
 
@@ -207,6 +209,14 @@ static DEFINE_PER_CPU(struct cpuhp_cpu_state, cpuhp_state) = {
 };
 
 #ifdef HAVE_CPUHP_BOOT_PREFETCH
+struct boot_rcu_cost *boot_rcu_slot(unsigned int cpu)
+{
+	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+	struct boot_ap_cost *cost = READ_ONCE(st->boot_cost);
+
+	return unlikely(cost) && st->ctrlprep ? &cost->rcu : NULL;
+}
+
 u64 *cpuhp_ap_wait_slot(unsigned int cpu)
 {
 	struct boot_ap_cost *cost = READ_ONCE(per_cpu(cpuhp_state, cpu).boot_cost);
@@ -2678,6 +2688,7 @@ static bool bulk_prepare_requested __initdata;
 static bool bulk_prepare_declined __initdata;
 static bool numa_seed_requested __initdata;
 static bool target_times_requested __initdata;
+static enum x86_cache_mode cpuinfo_split_mode __initdata;
 
 static void __init owner_early_decline(const char *why)
 {
@@ -2820,6 +2831,22 @@ static int __init parse_target_times(char *arg)
 	return arg ? kstrtobool(arg, &target_times_requested) : -EINVAL;
 }
 early_param("cpuhp.target_times", parse_target_times);
+
+static int __init parse_cpuinfo_split(char *arg)
+{
+	bool on;
+
+	if (arg && !kstrtobool(arg, &on))
+		cpuinfo_split_mode = on ? CACHE_SPLIT : CACHE_OFF;
+	else if (arg && IS_ENABLED(CONFIG_PROVE_LOCKING) && !strcmp(arg, "verify"))
+		cpuinfo_split_mode = CACHE_VERIFY;
+	else if (arg && IS_ENABLED(CONFIG_PROVE_LOCKING) && !strcmp(arg, "verify-fault"))
+		cpuinfo_split_mode = CACHE_TEST_FAULT;
+	else
+		return -EINVAL;
+	return 0;
+}
+early_param("cpuhp.cpuinfo_split", parse_cpuinfo_split);
 
 static bool __init elastic_direct_setup(void)
 {
@@ -3078,6 +3105,7 @@ struct boot_target_times {
 	u64 planned, idle_pick, formal_post, formal_pick, formal_end, send_return;
 	struct boot_idle_wait idle_work;
 	struct boot_ap_cost ap;
+	struct x86_cache_receipt cache;
 	const char *status;
 	int node, parent, builder, preparer, sender, idle_issuer;
 	bool smt_seed, node_seed;
@@ -3090,6 +3118,7 @@ static u64 wait_main_release __ro_after_init;
 static u64 target_times_origin __ro_after_init;
 
 struct boot_owner {
+	struct x86_boot_cache *caches;
 	struct boot_ready *ctx;
 	struct onekick_run *run;
 	struct boot_owner_shard *shards;
@@ -6458,10 +6487,10 @@ static void __init owner_init_node_seeds(struct boot_owner *b, const struct cpum
 	}
 
 	if (!target_times_requested)
-		return;
+		goto cache;
 	if (!IS_ENABLED(CONFIG_DEBUG_FS) || !smp_boot_start_stamp()) {
 		pr_warn("CPUHP target times unavailable: need debugfs and a working SMP clock\n");
-		return;
+		goto cache;
 	}
 	b->times = kvcalloc(nr_cpu_ids, sizeof(*b->times), GFP_KERNEL | __GFP_NOWARN);
 	/* The two threaded workqueue pools follow the actual smpboot catalogue. */
@@ -6472,7 +6501,7 @@ static void __init owner_init_node_seeds(struct boot_owner *b, const struct cpum
 		kvfree(b->times);
 		b->times = NULL;
 		pr_warn("CPUHP target times unavailable: no storage for %u CPUs\n", nr_cpu_ids);
-		return;
+		goto cache;
 	}
 	target_times_origin = smp_boot_start_stamp();
 	b->times[bp] = (struct boot_target_times) {
@@ -6487,6 +6516,19 @@ static void __init owner_init_node_seeds(struct boot_owner *b, const struct cpum
 		a->nr_smp_roles = smp_roles;
 		WRITE_ONCE(per_cpu(cpuhp_state, cpu).boot_cost, &b->times[cpu].ap);
 	}
+cache:
+	if (!cpuinfo_split_mode && !b->times)
+		return;
+	b->caches = kvcalloc(nr_cpu_ids, sizeof(*b->caches), GFP_KERNEL | __GFP_NOWARN);
+	if (!b->caches) {
+		pr_warn("CPUHP CPU-info split unavailable: allocation failed, using live reads\n");
+		return;
+	}
+	for_each_cpu(cpu, intended) {
+		b->caches[cpu].count.mode = cpuinfo_split_mode;
+		b->ctx->pub[cpu].cache = &b->caches[cpu];
+	}
+	WRITE_ONCE(x86_boot_cache_active, true);
 }
 
 static void *target_times_start(struct seq_file *m, loff_t *pos)
@@ -6521,6 +6563,53 @@ static void target_times_cb(struct seq_file *m, const struct boot_callback_cost 
 	seq_escape(m, c->name, ",\n\r\\");
 }
 
+static void target_times_rcu_header(struct seq_file *m)
+{
+	static const char * const work[] = { "boost", "exp", "nocb_gp", "nocb_cb" };
+	unsigned int i;
+
+	BUILD_BUG_ON(ARRAY_SIZE(work) != BR_WORKERS);
+	seq_puts(m, ",rcu_leaf,rcu_path,rcu_nocb_group,rcu_begin_ns,");
+	seq_puts(m, "rcu_root_want_ns,rcu_root_lock_ns,rcu_root_done_ns,");
+	seq_puts(m, "rcu_leaf_want_ns,rcu_leaf_lock_ns,rcu_leaf_done_ns,");
+	seq_puts(m, "rcu_mutex_want_ns,rcu_mutex_lock_ns,rcu_mutex_done_ns,rcu_nocb_begin_ns,");
+	seq_puts(m, "rcu_gp_want_ns,rcu_gp_lock_ns,rcu_gp_done_ns,rcu_nocb_end_ns,rcu_end_ns");
+	for (i = 0; i < ARRAY_SIZE(work); i++) {
+		const char *w = work[i];
+
+		seq_printf(m, ",%s_begin_ns,%s_queued_ns,%s_picked_ns,%s_child_ns", w, w, w, w);
+		seq_printf(m, ",%s_returned_ns,%s_end_ns,%s_err", w, w, w);
+	}
+	seq_putc(m, '\n');
+}
+
+static void target_times_rcu(struct seq_file *m, const struct boot_rcu_cost *r)
+{
+	static const char * const paths[] = { "inactive", "reuse", "locked-reuse", "setup" };
+	u64 base = target_times_origin;
+	unsigned int i;
+
+	if (r->at[BR_BEGIN])
+		seq_printf(m, ",%d,%s,%d", r->leaf, paths[r->path], r->group);
+	else
+		seq_puts(m, ",,,");
+	for (i = 0; i < BR_COUNT; i++)
+		target_times_span(m, base, r->at[i]);
+	for (i = 0; i < BR_WORKERS; i++) {
+		const struct boot_rcu_worker *w = &r->work[i];
+
+		target_times_span(m, base, w->begin);
+		target_times_span(m, base, w->fork.queued);
+		target_times_span(m, base, w->fork.picked);
+		target_times_span(m, base, w->fork.child);
+		target_times_span(m, base, w->returned);
+		target_times_span(m, base, w->end);
+		seq_putc(m, ',');
+		if (w->returned)
+			seq_printf(m, "%d", w->error);
+	}
+}
+
 static int target_times_show(struct seq_file *m, void *v)
 {
 	struct boot_target_times *r = v, *rows = m->private;
@@ -6540,7 +6629,11 @@ static int target_times_show(struct seq_file *m, void *v)
 		seq_puts(m, "online_max_at_ns,online_state,idle_issuer,send_return_ns,");
 		seq_puts(m, "info_want_ns,info_lock_ns,identified_ns,info_done_ns,");
 		seq_puts(m, "tsc_begin_ns,tsc_done_ns,cal_want_ns,cal_lock_ns,cal_done_ns,");
-		seq_puts(m, "irq_want_ns,irq_lock_ns,vector_lock_ns,vector_done_ns\n");
+		seq_puts(m, "irq_want_ns,irq_lock_ns,vector_lock_ns,vector_done_ns,");
+		seq_puts(m, "cache_begin_ns,cache_end_ns,cache_mode,cache_status,cache_entered,");
+		seq_puts(m, "cache_ready,cache_accepted,cache_private_count,cache_guard_count,");
+		seq_puts(m, "cache_locked_count,cache_reused_count,cache_checked_count,cache_mismatch_count");
+		target_times_rcu_header(m);
 		return 0;
 	}
 	if (!r->status)
@@ -6581,6 +6674,11 @@ static int target_times_show(struct seq_file *m, void *v)
 	target_times_span(m, base, r->send_return);
 	for (i = 0; i < AW_COUNT; i++)
 		target_times_span(m, base, r->ap.arch[i]);
+	seq_printf(m, ",%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u",
+		   r->cache.mode, r->cache.status, r->cache.entered, r->cache.ready,
+		   r->cache.accepted, r->cache.private_reads, r->cache.guard_reads,
+		   r->cache.locked_reads, r->cache.reused, r->cache.checked, r->cache.mismatches);
+	target_times_rcu(m, &r->ap.rcu);
 	seq_putc(m, '\n');
 	return 0;
 }
@@ -6672,12 +6770,15 @@ late_initcall(target_times_publish);
 
 static void __init owner_finish_bulk(struct boot_owner *b, const struct cpumask *intended)
 {
+	unsigned int entered = 0, ready = 0, accepted = 0, fallback = 0, bad = 0;
+	u64 private = 0, guards = 0, locked = 0, reused = 0, checked = 0;
 	unsigned int preps = 0, installs = 0, threads = 0, groups = 0, workers = 0, scalar = 0;
 	unsigned int priority_claims = 0, seed_full = 0;
 	unsigned int cpu, main = 0;
 	bool valid = true;
 
 	for_each_cpu(cpu, intended) {
+		const struct x86_cache_receipt *cache = b->caches ? &b->caches[cpu].count : NULL;
 		struct boot_owner_target *t = &b->targets[cpu];
 		struct boot_prep_assets *a = &b->ctx->stages[cpu].assets;
 		struct boot_owner_shard *s = &b->shards[t->shard];
@@ -6689,6 +6790,8 @@ static void __init owner_finish_bulk(struct boot_owner *b, const struct cpumask 
 		if (b->times) {
 			struct boot_target_times *r = &b->times[cpu];
 
+			if (cache)
+				r->cache = *cache;
 			r->node = t->shard;
 			WRITE_ONCE(per_cpu(cpuhp_state, cpu).boot_cost, NULL);
 			boot_idle_get_wait(cpu, &r->idle_work);
@@ -6706,6 +6809,18 @@ static void __init owner_finish_bulk(struct boot_owner *b, const struct cpumask 
 				    t->pre_failed ? "pre-failed" : "not-launched";
 		}
 
+		if (cache && cache->entered) {
+			entered++;
+			ready += cache->ready;
+			accepted += cache->accepted;
+			fallback += cache->status != CACHE_ACCEPTED;
+			private += cache->private_reads;
+			guards += cache->guard_reads;
+			locked += cache->locked_reads;
+			reused += cache->reused;
+			checked += cache->checked;
+			bad += cache->mismatches;
+		}
 		preps += b->ahead[cpu].assets.catalogue_preps + a->catalogue_preps;
 		installs += a->catalogue_installs;
 		threads += a->installed_threads;
@@ -6732,6 +6847,11 @@ static void __init owner_finish_bulk(struct boot_owner *b, const struct cpumask 
 	}
 	if (valid)
 		bulk_wave.targets = main;
+	WRITE_ONCE(x86_boot_cache_active, false);
+	if (cpuinfo_split_mode)
+		pr_info("CPUHP CPU-info split: version=1 mode=%u targets=%u ready=%u accepted=%u fallback=%u private_reads=%llu guard_reads=%llu locked_reads=%llu reused=%llu checked=%llu mismatches=%u\n",
+			cpuinfo_split_mode, entered, ready, accepted, fallback, private, guards,
+			locked, reused, checked, bad);
 	/* All writers have joined. Only the value snapshot survives init. */
 	saved_target_times = b->times;
 	b->times = NULL;
@@ -6750,6 +6870,7 @@ static void __init owner_free(struct boot_owner *b)
 {
 	if (!b)
 		return;
+	kvfree(b->caches);
 	kvfree(b->roles);
 	kvfree(b->times);
 	kfree(b->catalogue);

@@ -24,6 +24,7 @@
 #include <asm/tlbflush.h>
 
 #include "cpu.h"
+#include "boot-cache.h"
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/cpuhp_owner_cache.h>
@@ -242,17 +243,137 @@ static int cpuid4_info_fill_done(struct _cpuid4_info *id4, union _cpuid4_leaf_ea
 	return 0;
 }
 
-static int amd_fill_cpuid4_info(int index, struct _cpuid4_info *id4)
+#ifdef HAVE_X86_BOOT_DISCOVERY
+bool x86_boot_cache_active __read_mostly;
+
+void x86_boot_read_cache(struct x86_pub_target *p)
+{
+	struct x86_boot_cache *s = p->cache;
+	struct cpuinfo_x86 *raw = &p->raw;
+	unsigned int i;
+
+	/* No boot_cpu_data or shared topology inputs before the lock. */
+	s->count.status = CACHE_UNSUPPORTED;
+	if (!p->onekick || p->cpu != raw_smp_processor_id() || !p->captured ||
+	    !x86_boot_native_cpuid() || raw->x86_vendor != X86_VENDOR_AMD ||
+	    raw->x86 < 0x17 || raw->extended_cpuid_level < 0x8000001e ||
+	    !cpu_has(raw, X86_FEATURE_TOPOEXT))
+		return;
+
+	cpuid_read(0x80000005, &s->l1);
+	cpuid_read(0x80000006, &s->l2);
+	cpuid_read(0x8000001e, &s->node);
+	s->count.private_reads += 3;
+	for (i = 0; i < ARRAY_SIZE(s->det); i++) {
+		cpuid_read_subleaf(0x8000001d, i, &s->det[i]);
+		s->count.private_reads++;
+		if (!(s->det[i].eax & 0x1f))
+			break;
+	}
+	if (!i || i == ARRAY_SIZE(s->det)) {
+		s->count.status = CACHE_RANGE;
+		return;
+	}
+	s->nr = i + 1;
+	s->count.ready = true;
+	if (IS_ENABLED(CONFIG_PROVE_LOCKING) && s->count.mode == CACHE_TEST_FAULT)
+		s->l1.ecx ^= BIT(24);
+}
+
+struct x86_boot_cache *x86_boot_cache_begin(struct cpuinfo_x86 *c)
+{
+	struct x86_pub_target *p;
+	struct x86_boot_cache *s;
+	struct cpuid_regs node;
+
+	if (likely(!READ_ONCE(x86_boot_cache_active)) || c != raw_cpu_ptr(&cpu_info))
+		return NULL;
+	p = raw_cpu_read(x86_pub_target);
+	if (!p || !p->onekick || !p->cache)
+		return NULL;
+	s = p->cache;
+	s->active = true;
+	s->count.entered = true;
+	if (!s->count.ready)
+		return s;
+
+	/* The ordinary generic probe has committed the AP identity and forced options. */
+	if (!p->used || c->initialized || c->cpu_index != p->cpu ||
+	    c->x86_vfm != p->raw.x86_vfm || c->x86_stepping != p->raw.x86_stepping ||
+	    c->cpuid_level != p->raw.cpuid_level ||
+	    c->extended_cpuid_level != p->raw.extended_cpuid_level) {
+		s->count.status = CACHE_IDENTITY;
+	} else if (!cpu_has(c, X86_FEATURE_TOPOEXT) || !boot_cpu_has(X86_FEATURE_TOPOEXT)) {
+		s->count.status = CACHE_POLICY;
+	} else {
+		/* Independently check this AP's full live topology identity under the lock. */
+		cpuid_read(0x8000001e, &node);
+		s->count.guard_reads++;
+		if (memcmp(&node, &s->node, sizeof(node))) {
+			s->count.status = CACHE_MISMATCH;
+			s->count.mismatches++;
+			return s;
+		}
+		s->count.status = CACHE_ACCEPTED;
+		s->count.accepted = true;
+	}
+	return s;
+}
+
+void x86_boot_cache_read(struct x86_boot_cache *s, u32 leaf, u32 sub, struct cpuid_regs *r)
+{
+	const struct cpuid_regs *saved = NULL;
+
+	if (s->count.status == CACHE_ACCEPTED) {
+		switch (leaf) {
+		case 0x80000005:
+			saved = &s->l1;
+			break;
+		case 0x80000006:
+			saved = &s->l2;
+			break;
+		case 0x8000001e:
+			saved = &s->node;
+			break;
+		case 0x8000001d:
+			if (sub < s->nr)
+				saved = &s->det[sub];
+			break;
+		}
+	}
+	if (saved && s->count.mode == CACHE_SPLIT) {
+		*r = *saved;
+		s->count.reused++;
+		return;
+	}
+	cpuid_read_subleaf(leaf, sub, r);
+	s->count.locked_reads++;
+	if (saved) {
+		/* Verification always returns the live value, even on a mismatch. */
+		s->count.checked++;
+		if (memcmp(r, saved, sizeof(*r))) {
+			s->count.mismatches++;
+			s->count.status = CACHE_MISMATCH;
+		}
+	}
+}
+#endif
+
+static int amd_fill_cpuid4_info(int index, struct _cpuid4_info *id4, struct x86_boot_cache *s)
 {
 	union _cpuid4_leaf_eax eax;
 	union _cpuid4_leaf_ebx ebx;
 	union _cpuid4_leaf_ecx ecx;
-	u32 ignored;
+	struct cpuid_regs r;
 
-	if (boot_cpu_has(X86_FEATURE_TOPOEXT) || boot_cpu_data.x86_vendor == X86_VENDOR_HYGON)
-		cpuid_count(0x8000001d, index, &eax.full, &ebx.full, &ecx.full, &ignored);
-	else
+	if (boot_cpu_has(X86_FEATURE_TOPOEXT) || boot_cpu_data.x86_vendor == X86_VENDOR_HYGON) {
+		boot_cache_read(s, 0x8000001d, index, &r);
+		eax.full = r.eax;
+		ebx.full = r.ebx;
+		ecx.full = r.ecx;
+	} else {
 		legacy_amd_cpuid4(index, &eax, &ebx, &ecx);
+	}
 
 	return cpuid4_info_fill_done(id4, eax, ebx, ecx);
 }
@@ -274,13 +395,14 @@ static int fill_cpuid4_info(int index, struct _cpuid4_info *id4)
 	u8 cpu_vendor = boot_cpu_data.x86_vendor;
 
 	return (cpu_vendor == X86_VENDOR_AMD || cpu_vendor == X86_VENDOR_HYGON) ?
-		amd_fill_cpuid4_info(index, id4) :
+		amd_fill_cpuid4_info(index, id4, NULL) :
 		intel_fill_cpuid4_info(index, id4);
 }
 
-static int find_num_cache_leaves(struct cpuinfo_x86 *c)
+static int find_num_cache_leaves(struct cpuinfo_x86 *c, struct x86_boot_cache *s)
 {
-	unsigned int eax, ebx, ecx, edx, op;
+	struct cpuid_regs r;
+	unsigned int op;
 	union _cpuid4_leaf_eax cache_eax;
 	int i = -1;
 
@@ -288,8 +410,8 @@ static int find_num_cache_leaves(struct cpuinfo_x86 *c)
 	op = (c->x86_vendor == X86_VENDOR_AMD || c->x86_vendor == X86_VENDOR_HYGON) ? 0x8000001d : 4;
 	do {
 		++i;
-		cpuid_count(op, i, &eax, &ebx, &ecx, &edx);
-		cache_eax.full = eax;
+		boot_cache_read(s, op, i, &r);
+		cache_eax.full = r.eax;
 	} while (cache_eax.split.type != CTYPE_NULL);
 	return i;
 }
@@ -316,7 +438,11 @@ static unsigned int get_cache_id(u32 apicid, const struct _cpuid4_info *id4)
 
 void cacheinfo_amd_init_llc_id(struct cpuinfo_x86 *c, u16 die_id)
 {
-	if (!cpuid_amd_hygon_has_l3_cache())
+	struct x86_boot_cache *s = boot_cache_for(c);
+	struct cpuid_regs r;
+
+	boot_cache_read(s, 0x80000006, 0, &r);
+	if (!r.edx)
 		return;
 
 	if (c->x86 < 0x17) {
@@ -333,10 +459,10 @@ void cacheinfo_amd_init_llc_id(struct cpuinfo_x86 *c, u16 die_id)
 		 * Newer families: LLC ID is calculated from the number
 		 * of threads sharing the L3 cache.
 		 */
-		u32 llc_index = find_num_cache_leaves(c) - 1;
+		u32 llc_index = find_num_cache_leaves(c, s) - 1;
 		struct _cpuid4_info id4 = {};
 
-		if (!amd_fill_cpuid4_info(llc_index, &id4))
+		if (!amd_fill_cpuid4_info(llc_index, &id4, s))
 			c->topo.llc_id = get_cache_id(c->topo.apicid, &id4);
 	}
 }
@@ -356,18 +482,22 @@ void cacheinfo_hygon_init_llc_id(struct cpuinfo_x86 *c)
 void init_amd_cacheinfo(struct cpuinfo_x86 *c)
 {
 	struct cpu_cacheinfo *ci = get_cpu_cacheinfo(c->cpu_index);
+	struct x86_boot_cache *s = boot_cache_for(c);
+	struct cpuid_regs r;
 
 	if (boot_cpu_has(X86_FEATURE_TOPOEXT))
-		ci->num_leaves = find_num_cache_leaves(c);
-	else if (c->extended_cpuid_level >= 0x80000006)
-		ci->num_leaves = (cpuid_edx(0x80000006) & 0xf000) ? 4 : 3;
+		ci->num_leaves = find_num_cache_leaves(c, s);
+	else if (c->extended_cpuid_level >= 0x80000006) {
+		boot_cache_read(s, 0x80000006, 0, &r);
+		ci->num_leaves = (r.edx & 0xf000) ? 4 : 3;
+	}
 }
 
 void init_hygon_cacheinfo(struct cpuinfo_x86 *c)
 {
 	struct cpu_cacheinfo *ci = get_cpu_cacheinfo(c->cpu_index);
 
-	ci->num_leaves = find_num_cache_leaves(c);
+	ci->num_leaves = find_num_cache_leaves(c, NULL);
 }
 
 static void intel_cacheinfo_done(struct cpuinfo_x86 *c, unsigned int l3,
@@ -439,7 +569,7 @@ static bool intel_cacheinfo_0x4(struct cpuinfo_x86 *c)
 	 * that the number of leaves has been previously initialized.
 	 */
 	if (!ci->num_leaves)
-		ci->num_leaves = find_num_cache_leaves(c);
+		ci->num_leaves = find_num_cache_leaves(c, NULL);
 
 	if (!ci->num_leaves)
 		return false;
