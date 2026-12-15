@@ -2688,6 +2688,7 @@ static bool early_prepare_declined __initdata;
 static bool bulk_prepare_requested __initdata;
 static bool bulk_prepare_declined __initdata;
 static bool numa_seed_requested __initdata;
+static bool primary_first_requested __initdata;
 static bool target_times_requested __initdata;
 static bool target_softirq_requested __initdata;
 static enum x86_cache_mode cpuinfo_split_mode __initdata;
@@ -2827,6 +2828,12 @@ static int __init parse_numa_seed(char *arg)
 	return arg ? kstrtobool(arg, &numa_seed_requested) : -EINVAL;
 }
 early_param("cpuhp.numa_seed", parse_numa_seed);
+
+static int __init parse_primary_first(char *arg)
+{
+	return arg ? kstrtobool(arg, &primary_first_requested) : -EINVAL;
+}
+early_param("cpuhp.primary_first", parse_primary_first);
 
 static int __init parse_target_times(char *arg)
 {
@@ -3051,14 +3058,20 @@ struct boot_ready {
 	bool busy, no_worker;
 };
 
+enum elastic_job {
+	ELASTIC_KICK, ELASTIC_BUNDLE, ELASTIC_FORMAL, ELASTIC_IDLE, ELASTIC_NR_JOBS,
+};
+
+enum elastic_tier {
+	ELASTIC_FIRST, ELASTIC_SIBLINGS, ELASTIC_NR_TIERS,
+};
+
 struct boot_owner_shard {
 	raw_spinlock_t lock;
 	struct boot_owner_target *node_seed;
 	bool seed_prioritized;
 	struct list_head ready;
-	struct list_head prepare;
-	struct list_head formal;
-	struct list_head idle_jobs;
+	struct list_head jobs[ELASTIC_NR_TIERS][ELASTIC_NR_JOBS];
 	unsigned int depth;
 } ____cacheline_aligned_in_smp;
 
@@ -3077,6 +3090,8 @@ struct boot_owner_target {
 	struct boot_softirq softirq;
 	bool eligible, claimed, full, pre_failed, ap_failed, undone;
 	bool idle_ready, idle_queued, idle_last, listed, planned;
+	bool parent_last;
+	u8 tier;
 	bool kicked, dropped, cancelled;
 	bool prep_before_parent, bind_before_parent, prep_before_idle, bind_before_idle;
 	u64 runnable_stamp, claim_stamp, kick_stamp, full_stamp;
@@ -3148,7 +3163,8 @@ struct boot_owner {
 	unsigned int retained;
 	unsigned long catalogue_generation;
 	u64 first_kick, first_full;
-	atomic_t elastic_ready, elastic_prepare, elastic_formal, elastic_idle;
+	unsigned int nr_tiers;
+	atomic_t pending[ELASTIC_NR_TIERS][ELASTIC_NR_JOBS];
 };
 
 static bool owner_early_target(struct boot_owner *b, struct boot_owner_target *t)
@@ -3258,14 +3274,39 @@ static void owner_put(struct onekick_run *run)
 		wake_up(&onekick_wait);
 }
 
+static bool elastic_pending(struct boot_owner *b, enum elastic_job job)
+{
+	return atomic_read(&b->pending[ELASTIC_FIRST][job]) ||
+		(b->nr_tiers > 1 && atomic_read(&b->pending[ELASTIC_SIBLINGS][job]));
+}
+
+static void __init elastic_enqueue(struct boot_owner *b, struct boot_owner_target *t,
+				   enum elastic_job job, struct list_head *link)
+{
+	struct boot_owner_shard *s = &b->shards[t->shard];
+
+	lockdep_assert_held(&s->lock);
+	list_add_tail(link, &s->jobs[t->tier][job]);
+	atomic_inc(&b->pending[t->tier][job]);
+}
+
+static void __init elastic_promote_idle(struct boot_owner *b, struct boot_owner_target *t)
+{
+	struct boot_owner_shard *s = &b->shards[t->shard];
+
+	lockdep_assert_held(&s->lock);
+	if (b->idle_helpers && !list_empty(&t->idle_job))
+		list_move(&t->idle_job, &s->jobs[t->tier][ELASTIC_IDLE]);
+}
+
 static bool owner_ready(struct boot_owner *b)
 {
 	unsigned int i;
 
 	if (b->elastic)
-		return atomic_read(&b->elastic_ready) || atomic_read(&b->elastic_prepare) ||
-			(b->early_prepare && atomic_read(&b->elastic_formal)) ||
-			(b->idle_helpers && !b->preseed_only && atomic_read(&b->elastic_idle));
+		return elastic_pending(b, ELASTIC_KICK) || elastic_pending(b, ELASTIC_BUNDLE) ||
+			(b->early_prepare && elastic_pending(b, ELASTIC_FORMAL)) ||
+			(b->idle_helpers && !b->preseed_only && elastic_pending(b, ELASTIC_IDLE));
 	for (i = 0; i < b->nr_shards; i++) {
 		struct boot_owner_shard *s = &b->shards[i];
 		unsigned long flags;
@@ -3298,9 +3339,8 @@ static void __init elastic_make_launchable(struct boot_owner *b, struct boot_own
 	t->listed = true;
 	if (b->catalogue)
 		t->runnable_stamp = smp_boot_stamp();
-	list_add_tail(&t->ready, &s->ready);
+	elastic_enqueue(b, t, ELASTIC_KICK, &t->ready);
 	s->depth++;
-	atomic_inc(&b->elastic_ready);
 	secondary_target_event(t->cpu, CPUHP_WAVE_RUNNABLE);
 }
 
@@ -3323,8 +3363,7 @@ static void __init elastic_queue_formal(struct boot_owner *b, struct boot_owner_
 	t->prepare = OWNER_PREP_QUEUED;
 	if (b->times)
 		b->times[t->cpu].formal_post = smp_boot_stamp();
-	list_add_tail(&t->prep, &s->formal);
-	atomic_inc(&b->elastic_formal);
+	elastic_enqueue(b, t, ELASTIC_FORMAL, &t->prep);
 }
 
 /* Order each measured formal edge against this target's idle and parent gates. */
@@ -3444,8 +3483,11 @@ static void __ref owner_publish_full(struct onekick_run *run, unsigned int cpu)
 
 	/* Serialize the parent's FULL edge with its sibling's measured edges. */
 	if (b->early_prepare && child < nr_cpu_ids) {
-		s = &b->shards[b->targets[child].shard];
+		struct boot_owner_target *t = &b->targets[child];
+
+		s = &b->shards[t->shard];
 		raw_spin_lock_irqsave(&s->lock, flags);
+		t->parent_last = t->prepare == OWNER_PREP_BOUND && t->idle_ready && !t->idle_error;
 	}
 	if (b->catalogue)
 		b->targets[cpu].full_stamp = smp_boot_stamp();
@@ -3543,8 +3585,7 @@ static void __init owner_build_bundle(struct boot_owner *b, struct boot_owner_ta
 			secondary_target_event(t->cpu, CPUHP_WAVE_BUNDLE_READY);
 		owner_ahead_event(t->cpu, CPUHP_AHEAD_READY, a);
 	}
-	if (b->idle_helpers && !list_empty(&t->idle_job))
-		list_move(&t->idle_job, &b->shards[t->shard].idle_jobs);
+	elastic_promote_idle(b, t);
 	if (owner_early_target(b, t)) {
 		if (!b->preseed_only)
 			elastic_queue_formal(b, t, CPUHP_OWNER_WORKER);
@@ -5371,7 +5412,7 @@ static bool owner_ahead_matches(struct boot_owner *b, struct boot_owner_target *
 
 static struct boot_owner_target *__init
 owner_take(struct boot_owner_worker *w, unsigned int shard, unsigned int preferred,
-	   enum boot_ahead_state wanted)
+	   enum boot_ahead_state wanted, unsigned int tier)
 {
 	struct boot_owner *b = w->boot;
 	struct boot_owner_shard *s = &b->shards[shard];
@@ -5381,11 +5422,12 @@ owner_take(struct boot_owner_worker *w, unsigned int shard, unsigned int preferr
 
 	raw_spin_lock_irqsave(&s->lock, flags);
 	if (b->elastic) {
-		if (!list_empty(&s->ready)) {
-			t = list_first_entry(&s->ready, struct boot_owner_target, ready);
+		t = list_first_entry_or_null(&s->jobs[tier][ELASTIC_KICK],
+					     struct boot_owner_target, ready);
+		if (t) {
 			if (b->catalogue)
 				t->claim_stamp = smp_boot_stamp();
-			atomic_dec(&b->elastic_ready);
+			atomic_dec(&b->pending[tier][ELASTIC_KICK]);
 			secondary_target_event(t->cpu, CPUHP_WAVE_CLAIM);
 		}
 	} else if (preferred < nr_cpu_ids) {
@@ -5451,12 +5493,14 @@ static struct boot_owner_target *__init owner_claim(struct boot_owner_worker *w)
 
 	for (pass = 0; pass < (b->ahead ? ARRAY_SIZE(priority) : 1); pass++) {
 		if (child < nr_cpu_ids) {
-			t = owner_take(w, b->targets[child].shard, child, priority[pass]);
+			t = owner_take(w, b->targets[child].shard, child, priority[pass],
+				       ELASTIC_FIRST);
 			if (t)
 				return t;
 		}
 		for (i = 0; i < b->nr_shards; i++) {
-			t = owner_take(w, (local + i) % b->nr_shards, nr_cpu_ids, priority[pass]);
+			t = owner_take(w, (local + i) % b->nr_shards, nr_cpu_ids, priority[pass],
+				       ELASTIC_FIRST);
 			if (t)
 				return t;
 		}
@@ -5747,7 +5791,7 @@ static void __init owner_work(struct work_struct *work)
 }
 
 static struct boot_owner_target *__init
-elastic_prep_take(struct boot_owner *b, unsigned int id, bool seed_only)
+elastic_prep_take(struct boot_owner *b, unsigned int id, unsigned int tier, bool seed_only)
 {
 	struct boot_owner_shard *s = &b->shards[id];
 	struct boot_owner_target *t;
@@ -5762,7 +5806,8 @@ elastic_prep_take(struct boot_owner *b, unsigned int id, bool seed_only)
 		if (t)
 			s->seed_prioritized = true;
 	} else {
-		t = list_first_entry_or_null(&s->prepare, struct boot_owner_target, prep);
+		t = list_first_entry_or_null(&s->jobs[tier][ELASTIC_BUNDLE],
+					     struct boot_owner_target, prep);
 	}
 	if (t) {
 		list_del_init(&t->prep);
@@ -5773,11 +5818,10 @@ elastic_prep_take(struct boot_owner *b, unsigned int id, bool seed_only)
 		a->producer_pid = task_pid_nr(current);
 		if (b->times)
 			b->times[t->cpu].build = smp_boot_stamp();
-		atomic_dec(&b->elastic_prepare);
+		atomic_dec(&b->pending[tier][ELASTIC_BUNDLE]);
 		atomic_inc(&b->ahead_used);
 		/* A different FULL CPU can now build the idle task alongside this bundle. */
-		if (b->idle_helpers && !list_empty(&t->idle_job))
-			list_move(&t->idle_job, &s->idle_jobs);
+		elastic_promote_idle(b, t);
 		owner_ahead_event(t->cpu, CPUHP_AHEAD_BUILD, a);
 	}
 	raw_spin_unlock_irqrestore(&s->lock, flags);
@@ -5800,25 +5844,27 @@ static struct boot_owner_target *__init elastic_node_seed_take(struct boot_owner
 			return NULL;
 		if (!b->shards[id].node_seed)
 			continue;
-		t = elastic_prep_take(b, id, true);
+		t = elastic_prep_take(b, id, ELASTIC_FIRST, true);
 		if (t)
 			return t;
 	}
 }
 
-static bool __init elastic_do_formal(struct boot_owner_worker *w, unsigned int local)
+static bool __init elastic_do_formal(struct boot_owner_worker *w, unsigned int local,
+				     unsigned int tier)
 {
 	struct boot_owner *b = w->boot;
 	struct boot_owner_target *t;
 	unsigned int i;
 
-	if (!atomic_read(&b->elastic_formal))
+	if (!atomic_read(&b->pending[tier][ELASTIC_FORMAL]))
 		return false;
 	for (i = 0; i < b->nr_shards; i++) {
 		struct boot_owner_shard *s = &b->shards[(local + i) % b->nr_shards];
 
 		scoped_guard(raw_spinlock_irqsave, &s->lock) {
-			t = list_first_entry_or_null(&s->formal, struct boot_owner_target, prep);
+			t = list_first_entry_or_null(&s->jobs[tier][ELASTIC_FORMAL],
+						     struct boot_owner_target, prep);
 			if (t) {
 				if (t->prepare != OWNER_PREP_QUEUED)
 					panic("CPUHP early prepare: invalid queued CPU%u", t->cpu);
@@ -5826,7 +5872,7 @@ static bool __init elastic_do_formal(struct boot_owner_worker *w, unsigned int l
 				t->prepare = OWNER_PREP_ACTIVE;
 				if (b->times)
 					b->times[t->cpu].formal_pick = smp_boot_stamp();
-				atomic_dec(&b->elastic_formal);
+				atomic_dec(&b->pending[tier][ELASTIC_FORMAL]);
 			}
 		}
 		if (!t)
@@ -5838,30 +5884,99 @@ static bool __init elastic_do_formal(struct boot_owner_worker *w, unsigned int l
 }
 
 static struct boot_owner_target *__init
-elastic_idle_take(struct boot_owner *b, unsigned int id, bool prep_pending)
+elastic_idle_take(struct boot_owner *b, unsigned int id, unsigned int tier, bool prep_pending)
 {
 	struct boot_owner_shard *s = &b->shards[id];
 	struct boot_owner_target *t;
 	unsigned long flags;
 
 	raw_spin_lock_irqsave(&s->lock, flags);
-	t = list_first_entry_or_null(&s->idle_jobs, struct boot_owner_target, idle_job);
+	t = list_first_entry_or_null(&s->jobs[tier][ELASTIC_IDLE],
+				     struct boot_owner_target, idle_job);
 	if (t && prep_pending && b->ahead[t->cpu].state == AHEAD_EMPTY)
 		t = NULL;
 	if (t) {
 		list_del_init(&t->idle_job);
-		atomic_dec(&b->elastic_idle);
+		atomic_dec(&b->pending[tier][ELASTIC_IDLE]);
 	}
 	raw_spin_unlock_irqrestore(&s->lock, flags);
 	return t;
 }
 
+static bool __init elastic_dispatch_one(struct boot_owner_worker *w, unsigned int local,
+					unsigned int tier, bool *prefer_idle)
+{
+	struct boot_owner *b = w->boot;
+	atomic_t *pending = b->pending[tier];
+	struct boot_owner_target *t = NULL;
+	bool early = b->early_prepare && !b->preseed_only;
+	unsigned int i;
+
+	if (atomic_read(&pending[ELASTIC_KICK])) {
+		for (i = 0; !t && i < b->nr_shards; i++)
+			t = owner_take(w, (local + i) % b->nr_shards, nr_cpu_ids,
+				       AHEAD_READY, tier);
+		if (t) {
+			if (owner_early_target(b, t))
+				owner_launch_early(w, t);
+			else
+				owner_launch(w, t);
+			if (b->preseed_only && !READ_ONCE(b->first_kick))
+				WRITE_ONCE(b->preseed_closed, true);
+			return true;
+		}
+	}
+	if (b->preseed_only && READ_ONCE(b->preseed_closed))
+		return false;
+	/* Alternate formal and idle progress when both are ready in this tier. */
+	if (early && !*prefer_idle && elastic_do_formal(w, local, tier)) {
+		*prefer_idle = true;
+		return true;
+	}
+	if (b->idle_helpers && !b->preseed_only && atomic_read(&pending[ELASTIC_IDLE])) {
+		bool prep_pending = atomic_read(&pending[ELASTIC_BUNDLE]);
+
+		for (i = 0; !t && i < b->nr_shards; i++)
+			t = elastic_idle_take(b, (local + i) % b->nr_shards, tier, prep_pending);
+		if (t) {
+			struct boot_target_times *r = b->times ? &b->times[t->cpu] : NULL;
+			int ret;
+
+			if (r) {
+				r->idle_pick = smp_boot_stamp();
+				r->idle_issuer = w->cpu;
+			}
+			ret = boot_idle_prepare_helper(t->cpu, w->cpu, r ? &r->idle_work : NULL);
+			elastic_idle_complete(b, t->cpu, ret);
+			*prefer_idle = false;
+			return true;
+		}
+	}
+	if (early && *prefer_idle && elastic_do_formal(w, local, tier))
+		return true;
+	if (atomic_read(&pending[ELASTIC_BUNDLE])) {
+		if (tier == ELASTIC_FIRST)
+			t = elastic_node_seed_take(b);
+		for (i = 0; !t && i < b->nr_shards; i++)
+			t = elastic_prep_take(b, (local + i) % b->nr_shards, tier, false);
+	}
+	if (!t)
+		return false;
+	w->prep_jobs++;
+	w->prep_local += t->shard == local;
+	if (b->preseed_only && t->cpu != b->seed_cpu && !READ_ONCE(b->first_full))
+		w->prep_before_seed++;
+	if (t->parent < nr_cpu_ids && !cpumask_test_cpu(t->parent, &b->run->full))
+		w->prep_before_parent++;
+	owner_build_bundle(b, t);
+	return true;
+}
+
 static void __ref elastic_dispatch(struct boot_owner *b, unsigned int cpu)
 {
 	struct boot_owner_worker *w = &b->workers[cpu];
-	unsigned int local = cpu_to_node(cpu), i;
-	bool early = b->early_prepare && !b->preseed_only;
-	bool prefer_idle = false;
+	unsigned int local = cpu_to_node(cpu), tier;
+	bool prefer_idle[ELASTIC_NR_TIERS] = {};
 
 	if (current != per_cpu(cpuhp_state, cpu).thread || cpu != raw_smp_processor_id() ||
 	    !cpumask_test_cpu(cpu, &b->run->full) || !cpu_active(cpu))
@@ -5870,73 +5985,12 @@ static void __ref elastic_dispatch(struct boot_owner *b, unsigned int cpu)
 	if (!boot_elastic_fork_enter(cpu))
 		panic("CPUHP elastic: unsafe fork context on CPU%u", cpu);
 	for (;;) {
-		struct boot_owner_target *t = NULL;
-
-		if (atomic_read(&b->elastic_ready)) {
-			for (i = 0; !t && i < b->nr_shards; i++)
-				t = owner_take(w, (local + i) % b->nr_shards,
-					       nr_cpu_ids, AHEAD_READY);
-		}
-		if (t) {
-			if (owner_early_target(b, t))
-				owner_launch_early(w, t);
-			else
-				owner_launch(w, t);
-			if (b->preseed_only && !READ_ONCE(b->first_kick))
-				WRITE_ONCE(b->preseed_closed, true);
-			cond_resched();
-			continue;
-		}
-		if (b->preseed_only && READ_ONCE(b->preseed_closed))
+		/* Restart at primaries after each job; never wait for an in-flight one. */
+		for (tier = 0; tier < b->nr_tiers; tier++)
+			if (elastic_dispatch_one(w, local, tier, &prefer_idle[tier]))
+				break;
+		if (tier == b->nr_tiers)
 			break;
-		/* Alternate formal and idle progress when both are ready. */
-		if (early && !prefer_idle && elastic_do_formal(w, local)) {
-			prefer_idle = true;
-			cond_resched();
-			continue;
-		}
-		/* Non-seed idle jobs belong to the wave that can actually launch them. */
-		if (b->idle_helpers && !b->preseed_only &&
-		    atomic_read(&b->elastic_idle)) {
-			bool prep_pending = atomic_read(&b->elastic_prepare);
-
-			for (i = 0; !t && i < b->nr_shards; i++)
-				t = elastic_idle_take(b, (local + i) % b->nr_shards, prep_pending);
-			if (t) {
-				struct boot_target_times *r = b->times ? &b->times[t->cpu] : NULL;
-				int ret;
-
-				if (r) {
-					r->idle_pick = smp_boot_stamp();
-					r->idle_issuer = cpu;
-				}
-				ret = boot_idle_prepare_helper(t->cpu, cpu,
-							       r ? &r->idle_work : NULL);
-				elastic_idle_complete(b, t->cpu, ret);
-				prefer_idle = false;
-				cond_resched();
-				continue;
-			}
-		}
-		if (early && prefer_idle && elastic_do_formal(w, local)) {
-			cond_resched();
-			continue;
-		}
-		if (atomic_read(&b->elastic_prepare)) {
-			t = elastic_node_seed_take(b);
-			for (i = 0; !t && i < b->nr_shards; i++)
-				t = elastic_prep_take(b, (local + i) % b->nr_shards, false);
-		}
-		if (!t)
-			break;
-		w->prep_jobs++;
-		w->prep_local += t->shard == local;
-		if (b->preseed_only && t->cpu != b->ctx->pub[get_boot_cpu_id()].child &&
-		    !READ_ONCE(b->first_full))
-			w->prep_before_seed++;
-		if (t->parent < nr_cpu_ids && !cpumask_test_cpu(t->parent, &b->run->full))
-			w->prep_before_parent++;
-		owner_build_bundle(b, t);
 		cond_resched();
 	}
 	boot_elastic_fork_leave(cpu);
@@ -5953,7 +6007,7 @@ static struct boot_owner *__init owner_alloc(struct boot_ready *ctx,
 {
 	struct boot_owner *b;
 	bool direct = elastic_direct_setup();
-	unsigned int cpu, i;
+	unsigned int cpu, i, tier, job;
 
 	b = kzalloc_obj(*b);
 	if (!b)
@@ -5961,6 +6015,7 @@ static struct boot_owner *__init owner_alloc(struct boot_ready *ctx,
 	b->ctx = ctx;
 	b->run = run;
 	b->nr_shards = nr_node_ids;
+	b->nr_tiers = primary_first_requested && bulk_prepare_requested ? ELASTIC_NR_TIERS : 1;
 	b->elastic = cpuhp_elastic_requested();
 	b->idle_helpers = b->elastic && boot_idle_helpers_enabled();
 	b->early_prepare = early_prepare_requested;
@@ -5986,9 +6041,9 @@ static struct boot_owner *__init owner_alloc(struct boot_ready *ctx,
 	for (i = 0; i < b->nr_shards; i++) {
 		raw_spin_lock_init(&b->shards[i].lock);
 		INIT_LIST_HEAD(&b->shards[i].ready);
-		INIT_LIST_HEAD(&b->shards[i].prepare);
-		INIT_LIST_HEAD(&b->shards[i].formal);
-		INIT_LIST_HEAD(&b->shards[i].idle_jobs);
+		for (tier = 0; tier < b->nr_tiers; tier++)
+			for (job = 0; job < ELASTIC_NR_JOBS; job++)
+				INIT_LIST_HEAD(&b->shards[i].jobs[tier][job]);
 	}
 	for (cpu = 0; cpu < nr_cpu_ids; cpu++) {
 		struct boot_owner_worker *w = &b->workers[cpu];
@@ -6024,8 +6079,12 @@ static struct boot_owner *__init owner_alloc(struct boot_ready *ctx,
 		for_each_cpu_or(cpu, intended, cpumask_of(get_boot_cpu_id())) {
 			unsigned int child = ctx->pub[cpu].child;
 
-			if (child < nr_cpu_ids)
+			if (child < nr_cpu_ids) {
 				b->targets[child].parent = cpu;
+				/* The boot CPU's sibling is the mandatory first-SMT seed. */
+				if (b->nr_tiers > 1 && child != b->seed_cpu)
+					b->targets[child].tier = ELASTIC_SIBLINGS;
+			}
 		}
 	}
 	return b;
@@ -6048,12 +6107,10 @@ static void __init elastic_plan(struct boot_owner *b, unsigned int cpu)
 	t->planned = true;
 	if (b->times)
 		b->times[cpu].planned = smp_boot_stamp();
-	list_add_tail(&t->prep, &s->prepare);
-	atomic_inc(&b->elastic_prepare);
+	elastic_enqueue(b, t, ELASTIC_BUNDLE, &t->prep);
 	if (b->idle_helpers && !t->idle_ready && !t->idle_queued) {
 		t->idle_queued = true;
-		list_add_tail(&t->idle_job, &s->idle_jobs);
-		atomic_inc(&b->elastic_idle);
+		elastic_enqueue(b, t, ELASTIC_IDLE, &t->idle_job);
 	}
 	raw_spin_unlock_irqrestore(&s->lock, flags);
 }
@@ -6226,7 +6283,7 @@ static void __init elastic_epoch(struct boot_owner *b, const struct cpumask *int
 			if (b->targets[cpu].idle_ready)
 				continue;
 			elastic_idle_ready(b, cpu);
-			if (atomic_read(&b->elastic_ready))
+			if (elastic_pending(b, ELASTIC_KICK))
 				owner_recruit(b, bp);
 			cond_resched();
 		}
@@ -6238,7 +6295,7 @@ static void __init elastic_epoch(struct boot_owner *b, const struct cpumask *int
 		owner_recruit(b, bp);
 		elastic_join(b);
 	}
-	if (atomic_read(&b->elastic_ready) || (!b->preseed_only && owner_ready(b)))
+	if (elastic_pending(b, ELASTIC_KICK) || (!b->preseed_only && owner_ready(b)))
 		panic("CPUHP elastic: stranded work after drain");
 	if (b->preseed_only)
 		b->retained = atomic_read(&b->ahead_used);
@@ -6351,7 +6408,7 @@ static void __init owner_early_report(struct boot_owner *b, const struct cpumask
 {
 	struct {
 		unsigned int targets, prepares, bound, primary_kicks, sibling_kicks;
-		unsigned int prep_before_parent, bind_before_parent;
+		unsigned int prep_before_parent, bind_before_parent, parent_last;
 		unsigned int prep_before_idle, bind_before_idle;
 		unsigned int failed, rolled_back, cancelled, dropped;
 	} c = {};
@@ -6381,6 +6438,7 @@ static void __init owner_early_report(struct boot_owner *b, const struct cpumask
 		c.bound += bound;
 		c.primary_kicks += t->kicked && t->parent >= nr_cpu_ids;
 		c.sibling_kicks += t->kicked && t->parent < nr_cpu_ids;
+		c.parent_last += t->kicked && t->parent_last;
 		c.prep_before_parent += t->prep_before_parent;
 		c.bind_before_parent += t->bind_before_parent;
 		c.prep_before_idle += t->prep_before_idle;
@@ -6401,6 +6459,9 @@ static void __init owner_early_report(struct boot_owner *b, const struct cpumask
 		c.primary_kicks, c.sibling_kicks, c.prep_before_parent, c.bind_before_parent,
 		c.prep_before_idle, c.bind_before_idle, c.failed, c.rolled_back,
 		c.cancelled, c.dropped);
+	if (b->catalogue)
+		pr_info("CPUHP primary first: enabled=%u primary_kicks=%u sibling_kicks=%u parent_last=%u\n",
+			b->nr_tiers > 1, c.primary_kicks, c.sibling_kicks, c.parent_last);
 }
 
 static void __init owner_finish(struct boot_owner *b, const struct cpumask *intended)
@@ -6458,7 +6519,7 @@ static void __init owner_finish(struct boot_owner *b, const struct cpumask *inte
 				if (t->full || t->claimed)
 					panic("CPUHP elastic: CPU%u has a live idle job", cpu);
 				list_del_init(&t->idle_job);
-				atomic_dec(&b->elastic_idle);
+				atomic_dec(&b->pending[t->tier][ELASTIC_IDLE]);
 				c.idle_cancelled++;
 			}
 		}
@@ -6478,7 +6539,7 @@ static void __init owner_finish(struct boot_owner *b, const struct cpumask *inte
 	    c.sent != c.returned || c.sent != c.full + c.ap_failed ||
 	    c.prepares != c.prepared + c.prep_failed ||
 	    (!b->early_prepare && c.claimed_failed != c.pre_failed) ||
-	    (b->early_prepare && (atomic_read(&b->elastic_formal) ||
+	    (b->early_prepare && (elastic_pending(b, ELASTIC_FORMAL) ||
 				  atomic_read(&b->trace_ready))) ||
 	    c.registered != c.claims || c.full + 1 != cpumask_weight(&b->run->full))
 		panic("CPUHP owner: inconsistent final owner/target reduction");
@@ -6494,7 +6555,7 @@ static void __init owner_finish(struct boot_owner *b, const struct cpumask *inte
 		c.own_core, c.local, c.stolen, atomic_read(&b->run->outstanding));
 	owner_ahead_finish(b, intended);
 	if (b->idle_helpers) {
-		if (atomic_read(&b->elastic_idle) ||
+		if (elastic_pending(b, ELASTIC_IDLE) ||
 		    c.idle_queued != c.idle_done + c.idle_cancelled)
 			panic("CPUHP elastic: idle job accounting did not drain");
 		pr_info("CPUHP idle gates: jobs=%u completed=%u failed=%u cancelled=%u pending=0 idle_last=%u\n",
@@ -7215,6 +7276,8 @@ static bool __init onekick_boot(struct boot_ready *ctx, unsigned int max_cpus)
 	bool handled = false;
 	bool direct = elastic_direct_setup();
 
+	if (primary_first_requested && !bulk_prepare_requested)
+		pr_info("CPUHP primary first not enabled: need cpuhp.bulk_prepare=1\n");
 	if ((numa_seed_requested || target_times_requested) && !bulk_prepare_requested)
 		pr_info("CPUHP NUMA seeds/target times not enabled: need cpuhp.bulk_prepare=1\n");
 	if (bulk_prepare_requested && !early_prepare_requested)

@@ -1122,8 +1122,20 @@ Kernel parameters
 			prioritize building the first selected primary's thread
 			bundle on behalf of each additional NUMA node. Do not
 			change the CPU selection or the first SMT kick. Any
-			online helper can take the job. Ready kicks still take
-			precedence; no node waits at a barrier. Default: off.
+			online helper can take the job. Ready kicks in the same
+			priority class take precedence. Default: off.
+
+	cpuhp.primary_first=	[X86-64,EARLY] With admitted cpuhp.bulk_prepare=1,
+			prefer physical-core primaries across NUMA nodes for bundle
+			creation, idle construction, formal PREPARE/bind and launch.
+			Keep the mandatory first SMT seed. At every dispatch, take
+			runnable sibling work if no primary job can be claimed;
+			do not wait for all primaries to finish. A sibling still
+			requires its own primary FULL before launch. Default: off.
+			Independent of cpuhp.cal_lane. In either mode, the bulk
+			boot receipt reports parent_last: non-seed siblings kicked
+			whose bind and idle task were ready before their primary
+			reached FULL.
 
 	cpuhp.cpuinfo_split=	[X86-64,EARLY] With admitted cpuhp.bulk_prepare=1,
 			1: snapshot this AP's native AMD Family 17h or later
