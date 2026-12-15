@@ -1040,6 +1040,15 @@ Kernel parameters
 			build private target roles or launch ready CPUs.
 			The auto policy requires owner_launch and kthread_ahead.
 
+	cpuhp.cal_lane=	[X86-64,EARLY] Limit autonomous boot APs to one
+			identification waiter at the shared CPU-info lock.
+			Other identifiers wait at an outer lock; delay
+			calibration takes only the original lock. Does not
+			change calibration, identification or the SMT gate.
+			At late init, "CPUHP calibration lane:" counts APs
+			that completed each path. Default off; no effect on
+			ordinary CPU hotplug.
+
 	cpuhp.discovery=	[X86-64,EARLY] Experimental native AMD boot
 			optimization, only in admitted cpuhp.ready=prep.
 			identify: pre-read AP-private brand words after microcode

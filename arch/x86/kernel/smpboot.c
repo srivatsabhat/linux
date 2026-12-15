@@ -201,6 +201,38 @@ static void ap_setup_local(void)
 static DEFINE_PER_CPU(struct x86_boot_identity, boot_identity);
 /* Canonical identification copies and reduces boot_cpu_data; topology also writes it. */
 static DEFINE_RAW_SPINLOCK(boot_cpuinfo_lock);
+static DEFINE_RAW_SPINLOCK(boot_ident_lock);
+static bool boot_cal_lane __ro_after_init;
+static DEFINE_PER_CPU(u8, boot_cal_visits);
+
+enum {
+	BOOT_CAL_IDENTIFIED = BIT(0),
+	BOOT_CAL_FINISHED = BIT(1),
+};
+
+static int __init parse_cal_lane(char *arg)
+{
+	return kstrtobool(arg, &boot_cal_lane);
+}
+early_param("cpuhp.cal_lane", parse_cal_lane);
+
+static int __init report_cal_lane(void)
+{
+	unsigned int cpu, identified = 0, calibrated = 0;
+
+	if (!boot_cal_lane)
+		return 0;
+	for_each_possible_cpu(cpu) {
+		u8 visits = per_cpu(boot_cal_visits, cpu);
+
+		identified += !!(visits & BOOT_CAL_IDENTIFIED);
+		calibrated += !!(visits & BOOT_CAL_FINISHED);
+	}
+	pr_info("CPUHP calibration lane: version=1 identified=%u calibrated=%u\n",
+		identified, calibrated);
+	return 0;
+}
+late_initcall(report_cal_lane);
 
 static bool autonomous_ap(void)
 {
@@ -246,6 +278,9 @@ static void ap_starting(struct cpuhp_finish_sample *sample, u64 *waits)
 			cpuhp_ap_wait_mark(waits, AW_CACHE_END);
 		}
 		cpuhp_ap_wait_mark(waits, AW_INFO_WANT);
+		/* Queue identifiers here; calibration needs only the inner lock. */
+		if (boot_cal_lane)
+			raw_spin_lock(&boot_ident_lock);
 		raw_spin_lock(&boot_cpuinfo_lock);
 		cpuhp_ap_wait_mark(waits, AW_INFO_LOCK);
 	}
@@ -264,6 +299,10 @@ static void ap_starting(struct cpuhp_finish_sample *sample, u64 *waits)
 	if (local) {
 		cpuhp_ap_wait_mark(waits, AW_INFO_DONE);
 		raw_spin_unlock(&boot_cpuinfo_lock);
+		if (boot_cal_lane) {
+			raw_spin_unlock(&boot_ident_lock);
+			__this_cpu_or(boot_cal_visits, BOOT_CAL_IDENTIFIED);
+		}
 	}
 #endif
 	cpuhp_start_mark(sample, ST_SIBLINGS);
@@ -390,6 +429,8 @@ static void notrace __noendbr start_secondary(void *unused)
 		cpuhp_ap_wait_mark(waits, AW_CAL_LOCK);
 		ap_calibrate_delay();
 		cpuhp_ap_wait_mark(waits, AW_CAL_DONE);
+		if (boot_cal_lane)
+			__this_cpu_or(boot_cal_visits, BOOT_CAL_FINISHED);
 	} else
 #endif
 		ap_calibrate_delay();
