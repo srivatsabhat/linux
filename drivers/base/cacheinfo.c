@@ -15,6 +15,7 @@
 #include <linux/cpu.h>
 #include <linux/device.h>
 #include <linux/init.h>
+#include <linux/memory_hotplug.h>
 #include <linux/of.h>
 #include <linux/sched.h>
 #include <linux/sched/topology.h>
@@ -1041,6 +1042,16 @@ static void update_per_cpu_data_slice_size(bool cpu_online, unsigned int cpu,
 	}
 }
 
+/*
+ * Set while cacheinfo_sysfs_init() adds the CPUs that are online at boot,
+ * and while it removes them again if adding one of them fails. Adding or
+ * removing a CPU can change the LLC shared_cpu_map of the CPUs that share
+ * its LLC, so rather than updating their data slice size and the LLC size
+ * of their sched domain each time, cacheinfo_sysfs_init() updates all the
+ * CPUs once at the end.
+ */
+static bool cacheinfo_boot_setup __ro_after_init;
+
 static int cacheinfo_cpu_online(unsigned int cpu)
 {
 	int rc;
@@ -1057,7 +1068,8 @@ static int cacheinfo_cpu_online(unsigned int cpu)
 	mutex_lock(&cacheinfo_lock);
 	if (rc) {
 		free_cache_attributes(cpu);
-	} else if (cpu_map_shared_cache(true, cpu, &cpu_map)) {
+	} else if (!cacheinfo_boot_setup &&
+		   cpu_map_shared_cache(true, cpu, &cpu_map)) {
 		update_per_cpu_data_slice_size(true, cpu, cpu_map);
 		sched_update_llc_bytes(cpu_map);
 	}
@@ -1075,7 +1087,7 @@ static int cacheinfo_cpu_pre_down(unsigned int cpu)
 		cpu_cache_sysfs_exit(cpu);
 
 	free_cache_attributes(cpu);
-	if (nr_shared > 1) {
+	if (nr_shared > 1 && !cacheinfo_boot_setup) {
 		update_per_cpu_data_slice_size(false, cpu, cpu_map);
 		sched_update_llc_bytes(cpu_map);
 	}
@@ -1085,14 +1097,35 @@ static int cacheinfo_cpu_pre_down(unsigned int cpu)
 
 static int __init cacheinfo_sysfs_init(void)
 {
+	unsigned int cpu;
+	int ret;
+
+	cpus_read_lock();
+	cacheinfo_boot_setup = true;
+	ret = cpuhp_setup_state_cpuslocked(CPUHP_AP_BASE_CACHEINFO_ONLINE,
+					   "base/cacheinfo:online",
+					   cacheinfo_cpu_online,
+					   cacheinfo_cpu_pre_down);
+	cacheinfo_boot_setup = false;
+	if (ret)
+		goto out;
+
 	/*
-	 * Only creating the cache devices really runs in parallel, and that
-	 * takes kernfs_rwsem, so more than a few CPUs at once mostly add
-	 * contention.
+	 * Memory hotplug can change pcp->batch, which PCPF_FREE_HIGH_BATCH
+	 * depends on, too, and it frees the pagesets of a zone when it
+	 * offlines all of its memory. When a CPU comes online later, the CPU
+	 * hotplug lock is held for write, which keeps memory hotplug out.
+	 * Here it's only held for read, so keep memory hotplug out explicitly.
 	 */
-	return cpuhp_setup_state_parallel(CPUHP_AP_BASE_CACHEINFO_ONLINE,
-					  "base/cacheinfo:online",
-					  cacheinfo_cpu_online,
-					  cacheinfo_cpu_pre_down, 4);
+	get_online_mems();
+	for_each_online_cpu(cpu) {
+		update_per_cpu_data_slice_size_cpu(cpu);
+		setup_pcp_cacheinfo(cpu);
+	}
+	put_online_mems();
+	sched_update_llc_bytes(cpu_online_mask);
+out:
+	cpus_read_unlock();
+	return ret;
 }
 device_initcall(cacheinfo_sysfs_init);
