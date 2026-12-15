@@ -1128,14 +1128,21 @@ Kernel parameters
 	cpuhp.primary_first=	[X86-64,EARLY] With admitted cpuhp.bulk_prepare=1,
 			prefer physical-core primaries across NUMA nodes for bundle
 			creation, idle construction, formal PREPARE/bind and launch.
-			Keep the mandatory first SMT seed. At every dispatch, take
-			runnable sibling work if no primary job can be claimed;
-			do not wait for all primaries to finish. A sibling still
+			Keep the mandatory first SMT seed and do not wait for
+			all primaries to finish. A sibling still
 			requires its own primary FULL before launch. Default: off.
-			Independent of cpuhp.cal_lane. In either mode, the bulk
+			Independent of cpuhp.cal_lane. In all modes, the bulk
 			boot receipt reports parent_last: non-seed siblings kicked
 			whose bind and idle task were ready before their primary
 			reached FULL.
+
+			1: prefer any available primary job to any sibling job.
+			stage: try ready kicks of either class before preparation;
+			alternate formal PREPARE/bind and eligible idle work, then
+			build bundles. Within each job type prefer primaries across
+			all shards. Neither mode preempts work already in progress.
+			Only stage mode reports "CPUHP stage priority:" with counts
+			of dispatches for each job type; seed idle setup is inline.
 
 	cpuhp.cpuinfo_split=	[X86-64,EARLY] With admitted cpuhp.bulk_prepare=1,
 			1: snapshot this AP's native AMD Family 17h or later
