@@ -1144,6 +1144,12 @@ Kernel parameters
 			Only stage mode reports "CPUHP stage priority:" with counts
 			of dispatches for each job type; seed idle setup is inline.
 
+			kick: use primary priority only to claim a launchable CPU.
+			A ready sibling does not wait for primary preparation. Keep
+			bundle, idle and formal work in their original mixed queues.
+			"CPUHP kick priority:" reports non-seed claims by class and
+			primary claims made while a sibling kick was pending.
+
 	cpuhp.cpuinfo_split=	[X86-64,EARLY] With admitted cpuhp.bulk_prepare=1,
 			1: snapshot this AP's native AMD Family 17h or later
 			cache CPUID registers and extended topology identity
