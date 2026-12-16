@@ -2063,6 +2063,17 @@ static int storvsc_probe(struct hv_device *device,
 			host->nr_hw_queues = storvsc_max_hw_queues;
 		else
 			host->nr_hw_queues = num_present_cpus;
+
+		/*
+		 * can_queue covers the commands that all channels can have
+		 * outstanding together, not those of a single hardware queue.
+		 * Share the tags among the hardware queues so that blk-mq
+		 * doesn't allocate can_queue requests for each of them, but
+		 * don't let that switch the default I/O scheduler from none
+		 * to mq-deadline.
+		 */
+		host->host_tagset = 1;
+		host->no_sched_by_default = 1;
 	}
 
 	/*
