@@ -551,8 +551,16 @@ static void hwlat_init_hotplug_support(void)
 {
 	int ret;
 
-	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "trace/hwlat:online",
-				hwlat_cpu_init, hwlat_cpu_die);
+	/*
+	 * Do not have cpuhp call hwlat_cpu_init() for the CPUs that are online
+	 * already: that costs a cross-CPU wakeup for each of them. The work it
+	 * schedules only matters once the tracer runs in per-CPU mode, and
+	 * starting the tracer in that mode starts a thread on all online CPUs
+	 * by itself.
+	 */
+	ret = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
+					"trace/hwlat:online",
+					hwlat_cpu_init, hwlat_cpu_die);
 	if (ret < 0)
 		pr_warn(BANNER "Error to init cpu hotplug support\n");
 
