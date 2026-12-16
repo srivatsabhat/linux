@@ -2156,8 +2156,15 @@ static void osnoise_init_hotplug_support(void)
 {
 	int ret;
 
-	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "trace/osnoise:online",
-				osnoise_cpu_init, osnoise_cpu_die);
+	/*
+	 * Do not have cpuhp call osnoise_cpu_init() for the CPUs that are
+	 * online already: that costs a cross-CPU wakeup for each of them, and
+	 * the work it schedules only matters once a tracer is started, which
+	 * starts the workload on all online CPUs by itself.
+	 */
+	ret = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
+					"trace/osnoise:online",
+					osnoise_cpu_init, osnoise_cpu_die);
 	if (ret < 0)
 		pr_warn(BANNER "Error to init cpu hotplug support\n");
 
