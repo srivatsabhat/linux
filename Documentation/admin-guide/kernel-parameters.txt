@@ -1343,6 +1343,8 @@ Kernel parameters
 			hv-ref: Hyper-V partition reference counter (100 ns).
 			test-mono: monotonic clock for mechanism tests only.
 			Combined groups also report disjoint controller intervals.
+			The later sched_init_smp and cacheinfo_sysfs_init
+			phases are timed separately with the selected clock.
 			No per-CPU tracing needed. Default: disabled.
 
 	cpuhp.pipeline=	[X86-64,EARLY] With cpuhp.ready=prep, admit up to

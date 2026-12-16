@@ -1169,6 +1169,22 @@ u64 __init smp_boot_stamp(void)
 	return boot_wall == BOOT_WALL_TEST ? ktime_get_ns() : 0;
 }
 
+void __init smp_boot_phase_wall(const char *name, u64 start, int result)
+{
+	u64 end;
+
+	if (!boot_wall)
+		return;
+	end = smp_boot_stamp();
+	if (!start || end <= start) {
+		pr_warn("CPUHP boot phase: %s clock unavailable\n", name);
+		return;
+	}
+	pr_info("CPUHP boot phase: name=%s clock=%s start_ns=%llu end_ns=%llu elapsed_ns=%llu ret=%d\n",
+		name, boot_wall == BOOT_WALL_HV ? "hv-ref" : "test-mono",
+		start, end, end - start, result);
+}
+
 u64 __init smp_boot_start_stamp(void)
 {
 	return boot_start_ns;

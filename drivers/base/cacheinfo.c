@@ -1084,6 +1084,7 @@ static int cacheinfo_cpu_pre_down(unsigned int cpu)
 
 static int __init cacheinfo_sysfs_init(void)
 {
+	u64 start = smp_boot_stamp();
 	unsigned int cpu;
 	int ret;
 
@@ -1112,6 +1113,7 @@ static int __init cacheinfo_sysfs_init(void)
 	sched_update_llc_bytes(cpu_online_mask);
 out:
 	cpus_read_unlock();
+	smp_boot_phase_wall("cacheinfo_sysfs_init", start, ret);
 	return ret;
 }
 device_initcall(cacheinfo_sysfs_init);

@@ -156,6 +156,7 @@ extern int __cpu_up(unsigned int cpunum, struct task_struct *tidle);
  */
 extern void smp_cpus_done(unsigned int max_cpus);
 u64 __init smp_boot_stamp(void);
+void __init smp_boot_phase_wall(const char *name, u64 start, int result);
 void __init smp_boot_tail_stamps(u64 start, u64 topology, u64 nmi, u64 announce, u64 end);
 
 /*
@@ -192,6 +193,9 @@ static inline int get_boot_cpu_id(void)
 }
 
 #else /* !SMP */
+
+static inline u64 smp_boot_stamp(void) { return 0; }
+static inline void smp_boot_phase_wall(const char *name, u64 start, int result) { }
 
 static inline void smp_send_stop(void) { }
 
