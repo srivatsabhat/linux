@@ -241,6 +241,7 @@ void __weak acpi_processor_init_invariance_cppc(void)
 static enum cpuhp_state hp_online;
 static int __init acpi_processor_driver_init(void)
 {
+	unsigned int cpu;
 	int result = 0;
 
 	if (acpi_disabled)
@@ -258,12 +259,27 @@ static int __init acpi_processor_driver_init(void)
 	if (result < 0)
 		goto unregister_idle_drv;
 
-	result = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN,
-				   "acpi/cpu-drv:online",
-				   acpi_soft_cpu_online, NULL);
+	/*
+	 * Start the CPUs that are online already from here instead of having
+	 * cpuhp call acpi_soft_cpu_online() for each of them, which costs a
+	 * cross-CPU wakeup per CPU. Nothing in there has to run on the CPU it
+	 * is for: what must uses call_on_cpu() or smp_call_function_single().
+	 * The hotplug lock keeps the online CPUs stable, so each of them is
+	 * started either here or by the callback.
+	 */
+	cpus_read_lock();
+	result = cpuhp_setup_state_nocalls_cpuslocked(CPUHP_AP_ONLINE_DYN,
+						      "acpi/cpu-drv:online",
+						      acpi_soft_cpu_online,
+						      NULL);
+	if (result >= 0) {
+		hp_online = result;
+		for_each_online_cpu(cpu)
+			acpi_soft_cpu_online(cpu);
+	}
+	cpus_read_unlock();
 	if (result < 0)
 		goto err;
-	hp_online = result;
 	cpuhp_setup_state_nocalls(CPUHP_ACPI_CPUDRV_DEAD, "acpi/cpu-drv:dead",
 				  NULL, acpi_soft_cpu_dead);
 
