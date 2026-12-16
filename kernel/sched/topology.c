@@ -916,15 +916,9 @@ static bool alloc_sd_llc(const struct cpumask *cpu_map,
 			top_llc = parent;
 
 		if (top_llc->flags & SD_SHARE_LLC) {
-			int first = cpumask_first(sched_domain_span(top_llc));
-
 			sd->llc_max = max_lid + 1;
 			sd->llc_counts = p;
-			/* All CPUs in top_llc share the same LLC size and weight. */
-			if (first < i)
-				sd->llc_bytes = (*per_cpu_ptr(d->sd, first))->llc_bytes;
-			else
-				sd->llc_bytes = get_effective_llc_bytes(i, top_llc);
+			sd->llc_bytes = get_effective_llc_bytes(i, top_llc);
 		} else {
 			/* avoid memory leak */
 			kfree(p);
@@ -1023,20 +1017,12 @@ void sched_update_llc_bytes(const struct cpumask *cpus)
 	 * own LLC domain to scale its share of the physical cache.
 	 */
 	for_each_cpu(i, cpus) {
-		int first;
-
 		sdp = rcu_dereference_sched_domain(per_cpu(sd_llc, i));
 		if (!sdp)
 			continue;
 
 		sd = rcu_dereference_sched_domain(cpu_rq(i)->sd);
-		if (!sd)
-			continue;
-
-		first = cpumask_first(sched_domain_span(sdp));
-		if (first < i)
-			sd->llc_bytes = rcu_dereference_sched_domain(cpu_rq(first)->sd)->llc_bytes;
-		else
+		if (sd)
 			sd->llc_bytes = get_effective_llc_bytes(i, sdp);
 	}
 
