@@ -223,6 +223,14 @@ static void __init init_cache_modes(u64 pat)
 	pr_info("x86/PAT: Configuration [0-7]: %s\n", pat_msg);
 }
 
+bool __init pat_boot_cpu_matches(void)
+{
+	u64 val;
+
+	return this_cpu_has(X86_FEATURE_PAT) &&
+	       !rdmsrq_safe(MSR_IA32_CR_PAT, &val) && val == pat_msr_val;
+}
+
 void pat_cpu_init(void)
 {
 	if (!boot_cpu_has(X86_FEATURE_PAT)) {

@@ -49,6 +49,7 @@ struct set_mtrr_context {
 void fill_mtrr_var_range(unsigned int index,
 		u32 base_lo, u32 base_hi, u32 mask_lo, u32 mask_hi);
 bool get_mtrr_state(void);
+bool mtrr_boot_cpu_matches(void);
 
 extern const struct mtrr_ops *mtrr_if;
 extern struct mutex mtrr_mutex;

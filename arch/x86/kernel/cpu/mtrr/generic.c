@@ -981,6 +981,53 @@ void mtrr_generic_set_state(void)
 	}
 }
 
+/* Read-only: leave any firmware correction to the normal rendezvous. */
+bool __init mtrr_boot_cpu_matches(void)
+{
+	const u8 *fixed = mtrr_state.fixed_ranges;
+	struct fixed_range_block *block;
+	struct msr val;
+	unsigned int i;
+
+	if (!this_cpu_has(X86_FEATURE_MTRR) || !mtrr_state_set ||
+	    rdmsrq_safe(MSR_MTRRcap, &val.q) ||
+	    (val.l & MTRR_CAP_VCNT) != num_var_ranges ||
+	    !!(val.l & MTRR_CAP_FIX) != !!mtrr_state.have_fixed)
+		return false;
+	if (rdmsrq_safe(MSR_MTRRdefType, &val.q) ||
+	    (val.l & MTRR_DEF_TYPE_TYPE) != mtrr_state.def_type ||
+	    ((val.l & MTRR_DEF_TYPE_ENABLE) >> MTRR_STATE_SHIFT) != mtrr_state.enabled)
+		return false;
+
+	for (i = 0; i < num_var_ranges; i++) {
+		const struct mtrr_var_range *vr = &mtrr_state.var_ranges[i];
+
+		if (rdmsrq_safe(MTRRphysBase_MSR(i), &val.q) ||
+		    ((vr->base_lo ^ val.l) & ~MTRR_PHYSBASE_RSVD) ||
+		    ((vr->base_hi ^ val.h) & ~phys_hi_rsvd))
+			return false;
+		if (rdmsrq_safe(MTRRphysMask_MSR(i), &val.q) ||
+		    ((vr->mask_lo ^ val.l) & ~MTRR_PHYSMASK_RSVD) ||
+		    ((vr->mask_hi ^ val.h) & ~phys_hi_rsvd))
+			return false;
+	}
+
+	if (!mtrr_state.have_fixed)
+		return true;
+	if (boot_cpu_data.x86_vendor == X86_VENDOR_AMD && boot_cpu_data.x86 >= 0x0f &&
+	    (cc_platform_has(CC_ATTR_HOST_SEV_SNP) ||
+	     rdmsrq_safe(MSR_AMD64_SYSCFG, &val.q) || (val.l & K8_MTRRFIXRANGE_DRAM_MODIFY)))
+		return false;
+	for (block = fixed_range_blocks; block->ranges; block++) {
+		for (i = 0; i < block->ranges; i++, fixed += sizeof(val.q)) {
+			if (rdmsrq_safe(block->base_msr + i, &val.q) ||
+			    memcmp(&val.q, fixed, sizeof(val.q)))
+				return false;
+		}
+	}
+	return true;
+}
+
 /**
  * generic_set_mtrr - set variable MTRR register on the local CPU.
  *

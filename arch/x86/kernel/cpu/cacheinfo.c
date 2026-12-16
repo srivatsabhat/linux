@@ -19,12 +19,14 @@
 #include <asm/cacheinfo.h>
 #include <asm/cpufeature.h>
 #include <asm/cpuid/api.h>
+#include <asm/memtype.h>
 #include <asm/mtrr.h>
 #include <asm/smp.h>
 #include <asm/tlbflush.h>
 
 #include "cpu.h"
 #include "boot-cache.h"
+#include "mtrr/mtrr.h"
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/cpuhp_owner_cache.h>
@@ -1157,6 +1159,72 @@ void cache_aps_init(void)
 	if ((!elastic && !traced) || !cache_aps_init_boot(elastic, traced))
 		stop_machine(cache_rendezvous_handler, NULL, cpu_online_mask);
 	set_cache_aps_delayed_init(false);
+}
+
+#if defined(CONFIG_X86_64) && defined(CONFIG_MTRR)
+static bool cache_match_boot __initdata;
+
+static int __init parse_cache_match_boot(char *arg)
+{
+	return kstrtobool(arg, &cache_match_boot);
+}
+early_param("cpuhp.cache_match", parse_cache_match_boot);
+
+static void __init cache_match_check_cpu(void *arg)
+{
+	if (!(read_cr0() & (X86_CR0_CD | X86_CR0_NW)) && mtrr_boot_cpu_matches() &&
+	    (!(memory_caching_control & CACHE_PAT) || pat_boot_cpu_matches()))
+		cpumask_set_cpu(smp_processor_id(), arg);
+}
+
+static void __init cache_match_finish_cpu(void *unused)
+{
+	if (memory_caching_control & CACHE_PAT)
+		pat_cpu_init();
+	else
+		__flush_tlb_all();
+}
+
+static bool __init cache_try_boot_match(void)
+{
+	cpumask_var_t matched;
+	unsigned int nr_matched, nr_online;
+	bool all;
+
+	if (!cache_match_boot || !get_cache_aps_delayed_init() ||
+	    !(memory_caching_control & CACHE_MTRR))
+		return false;
+	if (!zalloc_cpumask_var(&matched, GFP_KERNEL)) {
+		pr_info("CPUHP boot cache match: no mask; using rendezvous\n");
+		return false;
+	}
+
+	cpus_read_lock();
+	/* MTRR writers take the CPU read lock before mtrr_mutex. */
+	mutex_lock(&mtrr_mutex);
+	on_each_cpu(cache_match_check_cpu, matched, 1);
+	nr_matched = cpumask_weight(matched);
+	nr_online = num_online_cpus();
+	all = cpumask_equal(matched, cpu_online_mask);
+	if (all) {
+		on_each_cpu(cache_match_finish_cpu, NULL, 1);
+		set_cache_aps_delayed_init(false);
+	}
+	mutex_unlock(&mtrr_mutex);
+	cpus_read_unlock();
+	free_cpumask_var(matched);
+	pr_info("CPUHP boot cache match: matched=%u online=%u path=%s\n",
+		nr_matched, nr_online, all ? "matched" : "rendezvous");
+	return all;
+}
+#else
+static inline bool cache_try_boot_match(void) { return false; }
+#endif
+
+void __init cache_aps_init_on_boot(void)
+{
+	if (!cache_try_boot_match())
+		cache_aps_init();
 }
 
 static int __init cache_ap_register(void)

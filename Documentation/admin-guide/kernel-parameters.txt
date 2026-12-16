@@ -1040,6 +1040,13 @@ Kernel parameters
 			build private target roles or launch ready CPUs.
 			The auto policy requires owner_launch and kthread_ahead.
 
+	cpuhp.cache_match=	[X86-64,EARLY] Experimental, default off. At initial
+			boot only, check MTRRs, cache-enable state and (when
+			managed) PAT on every online CPU. If all already match,
+			preserve per-CPU PAT/TLB initialization without the MTRR
+			rendezvous. Otherwise use the existing all-CPU setup.
+			Does not change runtime hotplug or suspend/resume.
+
 	cpuhp.cal_lane=	[X86-64,EARLY] Limit autonomous boot APs to one
 			identification waiter at the shared CPU-info lock.
 			Other identifiers wait at an outer lock; delay

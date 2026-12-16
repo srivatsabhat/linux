@@ -14,5 +14,6 @@ bool get_cache_aps_delayed_init(void);
 void cache_bp_init(void);
 void cache_bp_restore(void);
 void cache_aps_init(void);
+void cache_aps_init_on_boot(void);
 
 #endif /* _ASM_X86_CACHEINFO_H */

@@ -2027,7 +2027,7 @@ void __init native_smp_cpus_done(unsigned int max_cpus)
 	nmi = smp_boot_stamp();
 	impress_friends();
 	announce = smp_boot_stamp();
-	cache_aps_init();
+	cache_aps_init_on_boot();
 	smp_boot_tail_stamps(start, topology, nmi, announce, smp_boot_stamp());
 }
 

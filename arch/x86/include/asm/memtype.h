@@ -8,6 +8,7 @@
 extern bool pat_enabled(void);
 extern void pat_bp_init(void);
 extern void pat_cpu_init(void);
+bool pat_boot_cpu_matches(void);
 
 extern int memtype_reserve(u64 start, u64 end,
 		enum page_cache_mode req_pcm, enum page_cache_mode *ret_pcm);
