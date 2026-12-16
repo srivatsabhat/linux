@@ -465,6 +465,17 @@ static inline pgprot_t pte_pgprot(pte_t pte)
 	return __pgprot(pte_val(pfn_pte(pfn, __pgprot(0))) ^ pte_val(pte));
 }
 
+/*
+ * The W+X check reports mappings that user space can execute and writable
+ * ones that the kernel can execute.  Other entries, including empty ones, can
+ * be skipped.  Keep this in line with note_prot_uxn() and note_prot_wx().
+ */
+#define ptdump_wx_skippable ptdump_wx_skippable
+static inline bool ptdump_wx_skippable(u64 val)
+{
+	return !val || ((val & PTE_UXN) && (val & (PTE_RDONLY | PTE_PXN)));
+}
+
 #define pte_advance_pfn pte_advance_pfn
 static inline pte_t pte_advance_pfn(pte_t pte, unsigned long nr)
 {
