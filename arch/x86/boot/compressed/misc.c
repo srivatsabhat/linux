@@ -17,6 +17,7 @@
 #include "../string.h"
 #include "../voffset.h"
 #include <asm/bootparam_utils.h>
+#include <asm/kbp_stamps.h>
 
 /*
  * WARNING!!
@@ -387,6 +388,21 @@ static void early_sev_detect(void)
 		lines = cols = 0;
 }
 
+/* Hand the stamps to the kernel, see asm/kbp_stamps.h (x86-64 only) */
+static void record_kbp_stamps(u64 start)
+{
+	struct kbp_stamps *stamps;
+
+	if (!IS_ENABLED(CONFIG_X86_64))
+		return;
+
+	stamps = kbp_stamps_find(boot_params_ptr);
+	if (stamps) {
+		stamps->decomp_start = start;
+		stamps->decomp_end = kbp_rdtsc();
+	}
+}
+
 /*
  * The compressed kernel image (ZO), has been moved so that its position
  * is against the end of the buffer used to hold the uncompressed kernel
@@ -410,6 +426,7 @@ asmlinkage __visible void *extract_kernel(void *rmode, unsigned char *output)
 	memptr heap = (memptr)boot_heap;
 	unsigned long needed_size;
 	size_t entry_offset;
+	u64 start_tsc = kbp_rdtsc();
 
 	/* Retain x86 boot parameters pointer passed from startup_32/64. */
 	boot_params_ptr = rmode;
@@ -523,6 +540,8 @@ asmlinkage __visible void *extract_kernel(void *rmode, unsigned char *output)
 	debug_putstr("done.\nBooting the kernel (entry_offset: 0x");
 	debug_puthex(entry_offset);
 	debug_putstr(").\n");
+
+	record_kbp_stamps(start_tsc);
 
 	/* Disable exception handling before booting the kernel */
 	cleanup_exception_handling();

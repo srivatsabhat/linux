@@ -42,6 +42,7 @@
 #include <asm/sev.h>
 #include <asm/tdx.h>
 #include <asm/init.h>
+#include <asm/kbp_stamps.h>
 
 /*
  * Manage page tables very early on.
@@ -234,6 +235,8 @@ asmlinkage __visible void __init __noreturn x86_64_start_kernel(char * real_mode
 	MAYBE_BUILD_BUG_ON(!(((MODULES_END - 1) & PGDIR_MASK) ==
 				(__START_KERNEL & PGDIR_MASK)));
 	BUILD_BUG_ON(__fix_to_virt(__end_of_fixed_addresses) <= MODULES_END);
+
+	kbp_kernel_entry_tsc = kbp_rdtsc();
 
 	cr4_init_shadow();
 

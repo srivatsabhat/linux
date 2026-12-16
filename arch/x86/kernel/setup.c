@@ -23,6 +23,7 @@
 #include <linux/pci.h>
 #include <linux/random.h>
 #include <linux/root_dev.h>
+#include <linux/sched/clock.h>
 #include <linux/static_call.h>
 #include <linux/sysfb.h>
 #include <linux/swiotlb.h>
@@ -46,6 +47,7 @@
 #include <asm/io_apic.h>
 #include <asm/kasan.h>
 #include <asm/kaslr.h>
+#include <asm/kbp_stamps.h>
 #include <asm/mce.h>
 #include <asm/memtype.h>
 #include <asm/mtrr.h>
@@ -57,6 +59,7 @@
 #include <asm/proto.h>
 #include <asm/realmode.h>
 #include <asm/thermal.h>
+#include <asm/tsc.h>
 #include <asm/unwind.h>
 #include <asm/vsyscall.h>
 
@@ -477,6 +480,40 @@ static void __init add_kho(u64 phys_addr, u32 data_len)
 	early_memunmap(kho, size);
 }
 
+u64 __initdata kbp_kernel_entry_tsc;
+static struct kbp_stamps boot_stamps __initdata;
+
+static void __init add_kbp_stamps(u64 pa_data, u32 data_len)
+{
+	struct setup_data *sd;
+
+	if (data_len != sizeof(*sd) + sizeof(boot_stamps))
+		return;
+
+	sd = early_memremap(pa_data, data_len);
+	if (!sd) {
+		pr_warn("setup: failed to memremap kbp stamps\n");
+		return;
+	}
+
+	memcpy(&boot_stamps, sd->data, sizeof(boot_stamps));
+	early_memunmap(sd, data_len);
+}
+
+static void __init report_kbp_stamps(void)
+{
+	u64 now_tsc;
+
+	if (!IS_ENABLED(CONFIG_X86_64))
+		return;
+
+	now_tsc = kbp_rdtsc();
+	pr_info("kbp-stamps: purg_start=%llu purg_end=%llu decomp_start=%llu decomp_end=%llu kernel_entry=%llu now_tsc=%llu now_ns=%llu tsc_khz=%u\n",
+		boot_stamps.purg_start, boot_stamps.purg_end,
+		boot_stamps.decomp_start, boot_stamps.decomp_end,
+		kbp_kernel_entry_tsc, now_tsc, local_clock(), tsc_khz);
+}
+
 static void __init parse_setup_data(void)
 {
 	struct setup_data *data;
@@ -507,6 +544,9 @@ static void __init parse_setup_data(void)
 			break;
 		case SETUP_KEXEC_KHO:
 			add_kho(pa_data, data_len);
+			break;
+		case SETUP_KBP_STAMPS:
+			add_kbp_stamps(pa_data, data_len);
 			break;
 		case SETUP_RNG_SEED:
 			data = early_memremap(pa_data, data_len);
@@ -1019,6 +1059,7 @@ void __init setup_arch(char **cmdline_p)
 	init_hypervisor_platform();
 
 	tsc_early_init();
+	report_kbp_stamps();
 	x86_init.resources.probe_roms();
 
 	/*

@@ -21,12 +21,14 @@
 #include <linux/efi.h>
 #include <linux/random.h>
 #include <linux/sysfb.h>
+#include <linux/cc_platform.h>
 
 #include <asm/bootparam.h>
 #include <asm/setup.h>
 #include <asm/crash.h>
 #include <asm/efi.h>
 #include <asm/e820/api.h>
+#include <asm/kbp_stamps.h>
 #include <asm/kexec-bzimage64.h>
 
 #define MAX_ELFCOREHDR_STR_LEN	30	/* elfcorehdr=0x<64bit-value> */
@@ -297,6 +299,19 @@ static void setup_kho(const struct kimage *image, struct boot_params *params,
 	params->hdr.setup_data = params_load_addr + setup_data_offset;
 }
 
+/* Provide zeroed slots for the boot path TSC stamps, see asm/kbp_stamps.h */
+static void setup_kbp_stamps(struct boot_params *params,
+			     unsigned long params_load_addr,
+			     unsigned int setup_data_offset)
+{
+	struct setup_data *sd = (void *)params + setup_data_offset;
+
+	sd->type = SETUP_KBP_STAMPS;
+	sd->len = sizeof(struct kbp_stamps);
+	sd->next = params->hdr.setup_data;
+	params->hdr.setup_data = params_load_addr + setup_data_offset;
+}
+
 static int
 setup_boot_parameters(struct kimage *image, struct boot_params *params,
 		      unsigned long params_load_addr,
@@ -368,6 +383,10 @@ setup_boot_parameters(struct kimage *image, struct boot_params *params,
 	setup_data_offset += sizeof(struct setup_data) +
 			sizeof(struct efi_setup_data);
 #endif
+
+	setup_kbp_stamps(params, params_load_addr, setup_data_offset);
+	setup_data_offset += sizeof(struct setup_data) +
+			     sizeof(struct kbp_stamps);
 
 #ifdef CONFIG_OF_FLATTREE
 	if (image->force_dtb && initial_boot_params) {
@@ -485,6 +504,7 @@ static void *bzImage64_load(struct kimage *image, char *kernel,
 	unsigned long bootparam_load_addr, kernel_load_addr, initrd_load_addr;
 	struct bzimage64_data *ldata;
 	struct kexec_entry64_regs regs64;
+	u8 insns_ok;
 	void *stack;
 	unsigned int setup_hdr_offset = offsetof(struct boot_params, hdr);
 	unsigned int efi_map_offset, efi_map_sz, efi_setup_data_offset;
@@ -566,6 +586,8 @@ static void *bzImage64_load(struct kimage *image, char *kernel,
 	kbuf.bufsz = params_cmdline_sz + ALIGN(efi_map_sz, 16) +
 				sizeof(struct setup_data) +
 				sizeof(struct efi_setup_data) +
+				sizeof(struct setup_data) +
+				sizeof(struct kbp_stamps) +
 				sizeof(struct setup_data) +
 				RNG_SEED_LENGTH;
 
@@ -668,6 +690,17 @@ static void *bzImage64_load(struct kimage *image, char *kernel,
 	regs64.rsp = (unsigned long)stack;
 	ret = kexec_purgatory_get_set_symbol(image, "entry64_regs", &regs64,
 					     sizeof(regs64), 0);
+	if (ret)
+		goto out_free_params;
+
+	/*
+	 * Purgatory has no exception handlers.  In a guest with encrypted
+	 * memory RDTSC can raise #VC or #VE, so only let it read the TSC
+	 * elsewhere.
+	 */
+	insns_ok = !cc_platform_has(CC_ATTR_GUEST_MEM_ENCRYPT);
+	ret = kexec_purgatory_get_set_symbol(image, "purgatory_insns_ok",
+					     &insns_ok, sizeof(insns_ok), 0);
 	if (ret)
 		goto out_free_params;
 
