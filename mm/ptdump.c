@@ -6,6 +6,59 @@
 #include <linux/kasan.h>
 #include "internal.h"
 
+#ifndef ptdump_wx_skippable
+/*
+ * Whether the entry with the raw value @val (zero for a hole) cannot be
+ * reported by a W+X check, whatever the entries above it look like.  An
+ * architecture can define its own version in <asm/pgtable.h> to have more
+ * entries skipped.
+ */
+static inline bool ptdump_wx_skippable(u64 val)
+{
+	return !val;
+}
+#endif
+
+/* End the run of entries that was passed on last, with an empty entry. */
+static void ptdump_end_run(struct ptdump_state *st)
+{
+	pte_t pte_zero = {0};
+
+	st->note_page_pte(st, st->run_end, pte_zero);
+	st->run_open = false;
+}
+
+/*
+ * A W+X check only passes the entries to the architecture that can be
+ * reported.  The architecture does not notice the skipped entries, so if there
+ * are any between the entry passed on last and the one at @addr (which ends at
+ * @next), end the run of the former rather than letting it cover them.
+ */
+static void ptdump_start_entry(struct ptdump_state *st, unsigned long addr,
+			       unsigned long next)
+{
+	if (st->run_open && addr != st->run_end)
+		ptdump_end_run(st);
+
+	st->run_open = true;
+	/* ULONG_MAX for the last entry: wrap to 0, like the final flush */
+	st->run_end = ALIGN(next, PAGE_SIZE);
+}
+
+/* Whether the entry has to be passed on to the architecture */
+static bool ptdump_pass_on(struct ptdump_state *st, unsigned long addr,
+			   unsigned long next, u64 val)
+{
+	if (!st->check_wx)
+		return true;
+
+	if (ptdump_wx_skippable(val))
+		return false;
+
+	ptdump_start_entry(st, addr, next);
+	return true;
+}
+
 #if defined(CONFIG_KASAN_GENERIC) || defined(CONFIG_KASAN_SW_TAGS)
 /*
  * This is an optimization for KASAN=y case. Since all kasan page tables
@@ -15,11 +68,13 @@
  * W+X mapping or reading kernel_page_tables debugfs file.
  */
 static inline int note_kasan_page_table(struct mm_walk *walk,
-					unsigned long addr)
+					unsigned long addr, unsigned long next)
 {
 	struct ptdump_state *st = walk->private;
+	pte_t pte = kasan_early_shadow_pte[0];
 
-	st->note_page_pte(st, addr, kasan_early_shadow_pte[0]);
+	if (ptdump_pass_on(st, addr, next, pte_val(pte)))
+		st->note_page_pte(st, addr, pte);
 
 	walk->action = ACTION_CONTINUE;
 
@@ -36,8 +91,13 @@ static int ptdump_pgd_entry(pgd_t *pgd, unsigned long addr,
 #if CONFIG_PGTABLE_LEVELS > 4 && \
 		(defined(CONFIG_KASAN_GENERIC) || defined(CONFIG_KASAN_SW_TAGS))
 	if (pgd_page(val) == virt_to_page(lm_alias(kasan_early_shadow_p4d)))
-		return note_kasan_page_table(walk, addr);
+		return note_kasan_page_table(walk, addr, next);
 #endif
+
+	if (pgd_leaf(val) && !ptdump_pass_on(st, addr, next, pgd_val(val))) {
+		walk->action = ACTION_CONTINUE;
+		return 0;
+	}
 
 	if (st->effective_prot_pgd)
 		st->effective_prot_pgd(st, val);
@@ -59,8 +119,13 @@ static int ptdump_p4d_entry(p4d_t *p4d, unsigned long addr,
 #if CONFIG_PGTABLE_LEVELS > 3 && \
 		(defined(CONFIG_KASAN_GENERIC) || defined(CONFIG_KASAN_SW_TAGS))
 	if (p4d_page(val) == virt_to_page(lm_alias(kasan_early_shadow_pud)))
-		return note_kasan_page_table(walk, addr);
+		return note_kasan_page_table(walk, addr, next);
 #endif
+
+	if (p4d_leaf(val) && !ptdump_pass_on(st, addr, next, p4d_val(val))) {
+		walk->action = ACTION_CONTINUE;
+		return 0;
+	}
 
 	if (st->effective_prot_p4d)
 		st->effective_prot_p4d(st, val);
@@ -82,8 +147,13 @@ static int ptdump_pud_entry(pud_t *pud, unsigned long addr,
 #if CONFIG_PGTABLE_LEVELS > 2 && \
 		(defined(CONFIG_KASAN_GENERIC) || defined(CONFIG_KASAN_SW_TAGS))
 	if (pud_page(val) == virt_to_page(lm_alias(kasan_early_shadow_pmd)))
-		return note_kasan_page_table(walk, addr);
+		return note_kasan_page_table(walk, addr, next);
 #endif
+
+	if (pud_leaf(val) && !ptdump_pass_on(st, addr, next, pud_val(val))) {
+		walk->action = ACTION_CONTINUE;
+		return 0;
+	}
 
 	if (st->effective_prot_pud)
 		st->effective_prot_pud(st, val);
@@ -96,6 +166,31 @@ static int ptdump_pud_entry(pud_t *pud, unsigned long addr,
 	return 0;
 }
 
+/*
+ * Scan a page table directly instead of having the page walker call back for
+ * each of its entries: nearly all of them are skipped by a W+X check.
+ */
+static void ptdump_check_ptes(struct ptdump_state *st, pmd_t *pmd,
+			      unsigned long addr, unsigned long end)
+{
+	pte_t *pte = pte_offset_kernel(pmd, addr);
+
+	for (;;) {
+		pte_t val = ptep_get(pte);
+
+		if (!ptdump_wx_skippable(pte_val(val))) {
+			ptdump_start_entry(st, addr, addr + PAGE_SIZE);
+			if (st->effective_prot_pte)
+				st->effective_prot_pte(st, val);
+			st->note_page_pte(st, addr, val);
+		}
+		if (addr >= end - PAGE_SIZE)
+			break;
+		addr += PAGE_SIZE;
+		pte++;
+	}
+}
+
 static int ptdump_pmd_entry(pmd_t *pmd, unsigned long addr,
 			    unsigned long next, struct mm_walk *walk)
 {
@@ -104,13 +199,21 @@ static int ptdump_pmd_entry(pmd_t *pmd, unsigned long addr,
 
 #if defined(CONFIG_KASAN_GENERIC) || defined(CONFIG_KASAN_SW_TAGS)
 	if (pmd_page(val) == virt_to_page(lm_alias(kasan_early_shadow_pte)))
-		return note_kasan_page_table(walk, addr);
+		return note_kasan_page_table(walk, addr, next);
 #endif
+
+	if (pmd_leaf(val) && !ptdump_pass_on(st, addr, next, pmd_val(val))) {
+		walk->action = ACTION_CONTINUE;
+		return 0;
+	}
 
 	if (st->effective_prot_pmd)
 		st->effective_prot_pmd(st, val);
 	if (pmd_leaf(val)) {
 		st->note_page_pmd(st, addr, val);
+		walk->action = ACTION_CONTINUE;
+	} else if (st->check_wx && pmd_present(val) && walk->mm == &init_mm) {
+		ptdump_check_ptes(st, pmd, addr, next);
 		walk->action = ACTION_CONTINUE;
 	}
 
@@ -122,6 +225,9 @@ static int ptdump_pte_entry(pte_t *pte, unsigned long addr,
 {
 	struct ptdump_state *st = walk->private;
 	pte_t val = ptep_get(pte);
+
+	if (!ptdump_pass_on(st, addr, next, pte_val(val)))
+		return 0;
 
 	if (st->effective_prot_pte)
 		st->effective_prot_pte(st, val);
@@ -172,9 +278,35 @@ static const struct mm_walk_ops ptdump_ops = {
 	.pte_hole	= ptdump_hole,
 };
 
+/*
+ * A W+X check does not need to be told about holes: they cannot be reported,
+ * and the run before a hole is ended when the next entry is passed on or the
+ * walk ends.
+ */
+static const struct mm_walk_ops ptdump_check_ops = {
+	.pgd_entry	= ptdump_pgd_entry,
+	.p4d_entry	= ptdump_p4d_entry,
+	.pud_entry	= ptdump_pud_entry,
+	.pmd_entry	= ptdump_pmd_entry,
+	.pte_entry	= ptdump_pte_entry,
+};
+
 void ptdump_walk_pgd(struct ptdump_state *st, struct mm_struct *mm, pgd_t *pgd)
 {
 	const struct ptdump_range *range = st->range;
+	const struct mm_walk_ops *ops = st->check_wx ? &ptdump_check_ops :
+							&ptdump_ops;
+
+	/*
+	 * Tell the architecture where the walk starts: it expects its first
+	 * note_page() call to be for the entry at the start of the range, which
+	 * is not the case if the leading entries are skipped.
+	 */
+	if (st->check_wx && range->start != range->end) {
+		pte_t pte_zero = {0};
+
+		st->note_page_pte(st, range->start, pte_zero);
+	}
 
 	get_online_mems();
 	mmap_write_lock(mm);
@@ -184,7 +316,7 @@ void ptdump_walk_pgd(struct ptdump_state *st, struct mm_struct *mm, pgd_t *pgd)
 
 	while (range->start != range->end) {
 		walk_page_range_debug(mm, range->start, range->end,
-				      &ptdump_ops, pgd, st);
+				      ops, pgd, st);
 		range++;
 	}
 
@@ -192,6 +324,9 @@ void ptdump_walk_pgd(struct ptdump_state *st, struct mm_struct *mm, pgd_t *pgd)
 		mmap_write_unlock(&init_mm);
 	mmap_write_unlock(mm);
 	put_online_mems();
+
+	if (st->run_open)
+		ptdump_end_run(st);
 
 	/* Flush out the last page */
 	st->note_page_flush(st);

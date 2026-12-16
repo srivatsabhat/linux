@@ -23,6 +23,18 @@ struct ptdump_state {
 	void (*effective_prot_p4d)(struct ptdump_state *st, p4d_t p4d);
 	void (*effective_prot_pgd)(struct ptdump_state *st, pgd_t pgd);
 	const struct ptdump_range *range;
+	/*
+	 * Set by the architecture for a walk that only checks for W+X mappings
+	 * and prints nothing.  The note_page callbacks are then only called for
+	 * entries that ptdump_wx_skippable() does not skip, and for an empty
+	 * entry through note_page_pte() at the start of the walk and wherever
+	 * a run of such entries ends.  An empty entry must end any run and
+	 * must not influence the outcome of the check.
+	 */
+	bool check_wx;
+	/* Private to mm/ptdump.c: end of the last entry passed on, if any */
+	bool run_open;
+	unsigned long run_end;
 };
 
 bool ptdump_walk_pgd_level_core(struct seq_file *m,
