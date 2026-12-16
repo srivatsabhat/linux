@@ -1885,6 +1885,24 @@ void sched_init_dl_servers(void)
 	}
 }
 
+void __dl_server_attach_root(struct sched_dl_entity *dl_se, struct rq *rq)
+{
+	u64 new_bw = dl_se->dl_bw;
+	int cpu = cpu_of(rq);
+	struct dl_bw *dl_b;
+
+	if (!dl_se->dl_bw_attached)
+		return;
+
+	dl_b = dl_bw_of(cpu_of(rq));
+	guard(raw_spinlock)(&dl_b->lock);
+
+	if (!dl_bw_cpus(cpu))
+		return;
+
+	__dl_add(dl_b, new_bw, dl_bw_cpus(cpu));
+}
+
 int dl_server_apply_params(struct sched_dl_entity *dl_se, u64 runtime, u64 period, bool init)
 {
 	u64 old_bw = (init || !dl_se->dl_bw_attached) ? 0 :
@@ -1944,7 +1962,7 @@ static int __dl_server_attach_bw_locked(struct sched_dl_entity *dl_se,
 	 * Always update @rq->dl.this_bw, but only update @dl_b->total_bw
 	 * (and run the overflow check it gates) while this CPU is active.
 	 *
-	 * This mirrors dl_server_add_bw() during root-domain rebuilds, which
+	 * This mirrors dl_server_sum_bw() during root-domain rebuilds, which
 	 * only publishes bandwidth from active CPUs into @dl_b.
 	 */
 	if (cpu_active(cpu_of(rq))) {
@@ -1984,7 +2002,7 @@ static void __dl_server_detach_bw_locked(struct sched_dl_entity *dl_se,
 
 	/*
 	 * Update @dl_b only while this CPU is active, matching
-	 * dl_server_add_bw() during root-domain rebuilds.
+	 * dl_server_sum_bw() during root-domain rebuilds.
 	 *
 	 * If this CPU is inactive, its bandwidth is not currently accounted in
 	 * @dl_b->total_bw: either attach skipped adding it, or a rebuild
@@ -3412,8 +3430,7 @@ void dl_add_task_root_domain(struct task_struct *p)
 	struct cpumask *msk;
 
 	raw_spin_lock_irqsave(&p->pi_lock, rf.flags);
-	if (!dl_task(p) || dl_entity_is_special(&p->dl) ||
-	    (READ_ONCE(p->__state) == TASK_DEAD && !cpu_active(task_cpu(p)))) {
+	if (!dl_task(p) || dl_entity_is_special(&p->dl)) {
 		raw_spin_unlock_irqrestore(&p->pi_lock, rf.flags);
 		return;
 	}
@@ -3467,7 +3484,7 @@ static u64 dl_server_read_bw(int cpu)
 	return dl_bw;
 }
 
-static void dl_clear_root_domain(struct root_domain *rd)
+void dl_clear_root_domain(struct root_domain *rd)
 {
 	u64 total_bw = 0;
 	s64 extra_bw = 0;
@@ -3500,33 +3517,6 @@ void dl_clear_root_domain_cpu(int cpu)
 {
 	dl_clear_root_domain(cpu_rq(cpu)->rd);
 }
-
-#ifndef CONFIG_CPUSETS
-void dl_rebuild_rd_accounting(void)
-{
-	struct task_struct *g, *p;
-	u64 cookie = ++dl_cookie;
-	int cpu;
-
-	lockdep_assert_cpus_held();
-	lockdep_assert_held(&sched_domains_mutex);
-
-	rcu_read_lock();
-	for_each_possible_cpu(cpu) {
-		if (dl_bw_visited(cpu, cookie))
-			continue;
-
-		dl_clear_root_domain_cpu(cpu);
-	}
-	for_each_process_thread(g, p) {
-		/* Racy pre-check; dl_add_task_root_domain() rechecks under pi_lock. */
-		if (!dl_prio(READ_ONCE(p->prio)))
-			continue;
-		dl_add_task_root_domain(p);
-	}
-	rcu_read_unlock();
-}
-#endif
 
 static void switched_from_dl(struct rq *rq, struct task_struct *p)
 {
