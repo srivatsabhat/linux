@@ -41,16 +41,13 @@ static DEFINE_PER_CPU(struct led_trigger_cpu, cpu_trig);
 static struct led_trigger *trig_cpu_all;
 static atomic_t num_active_cpus = ATOMIC_INIT(0);
 
-/**
- * ledtrig_cpu - emit a CPU event as a trigger
- * @ledevt: CPU event to be emitted
- *
- * Emit a CPU event on a CPU core, which will trigger a
- * bound LED to turn on or turn off.
+/*
+ * Emit a CPU event on behalf of @cpu, which does not have to be the current
+ * CPU.
  */
-void ledtrig_cpu(enum cpu_led_event ledevt)
+static void ledtrig_cpu_event(unsigned int cpu, enum cpu_led_event ledevt)
 {
-	struct led_trigger_cpu *trig = this_cpu_ptr(&cpu_trig);
+	struct led_trigger_cpu *trig = per_cpu_ptr(&cpu_trig, cpu);
 	bool is_active = trig->is_active;
 
 	/* Locate the correct CPU LED */
@@ -91,6 +88,18 @@ void ledtrig_cpu(enum cpu_led_event ledevt)
 			DIV_ROUND_UP(LED_FULL * active_cpus, total_cpus));
 
 	}
+}
+
+/**
+ * ledtrig_cpu - emit a CPU event as a trigger
+ * @ledevt: CPU event to be emitted
+ *
+ * Emit a CPU event on a CPU core, which will trigger a
+ * bound LED to turn on or turn off.
+ */
+void ledtrig_cpu(enum cpu_led_event ledevt)
+{
+	ledtrig_cpu_event(smp_processor_id(), ledevt);
 }
 EXPORT_SYMBOL(ledtrig_cpu);
 
@@ -163,8 +172,36 @@ static int __init ledtrig_cpu_init(void)
 
 	register_syscore(&ledtrig_cpu_syscore);
 
-	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "leds/trigger:starting",
-				ledtrig_online_cpu, ledtrig_prepare_down_cpu);
+	cpus_read_lock();
+	if (IS_ENABLED(CONFIG_ARM)) {
+		/*
+		 * arm also reports the idle loop of its CPUs, and a CPU is
+		 * active only while it is not idle: starting an idle CPU from
+		 * here would leave it lit until it wakes up, so have cpuhp call
+		 * ledtrig_online_cpu() on each CPU, which takes it out of idle.
+		 */
+		ret = cpuhp_setup_state_cpuslocked(CPUHP_AP_ONLINE_DYN,
+						   "leds/trigger:starting",
+						   ledtrig_online_cpu,
+						   ledtrig_prepare_down_cpu);
+	} else {
+		/*
+		 * Emit CPU_LED_START for the CPUs that are online already from
+		 * here: having cpuhp call ledtrig_online_cpu() for them costs a
+		 * cross-CPU wakeup per CPU. The hotplug lock keeps the online
+		 * CPUs stable, so each of them gets the event either here or
+		 * from the callback, and nothing else changes their state.
+		 */
+		ret = cpuhp_setup_state_nocalls_cpuslocked(CPUHP_AP_ONLINE_DYN,
+							   "leds/trigger:starting",
+							   ledtrig_online_cpu,
+							   ledtrig_prepare_down_cpu);
+		if (ret >= 0) {
+			for_each_online_cpu(cpu)
+				ledtrig_cpu_event(cpu, CPU_LED_START);
+		}
+	}
+	cpus_read_unlock();
 	if (ret < 0)
 		pr_err("CPU hotplug notifier for ledtrig-cpu could not be registered: %d\n",
 		       ret);
