@@ -664,15 +664,7 @@ static DEFINE_PER_CPU(struct device *, ci_cache_dev);
 #define per_cpu_cache_dev(cpu)	(per_cpu(ci_cache_dev, cpu))
 
 static cpumask_t cache_dev_map;
-
-/*
- * cacheinfo_sysfs_init() sets up the CPUs online at boot in parallel.
- * Detecting or freeing the cache attributes of a CPU, and updating the
- * per-CPU LLC data of the CPUs sharing its LLC, walk and update the
- * cacheinfo of other CPUs, so cacheinfo_cpu_online() does those under
- * this lock. It also serializes cache_get_priv_group(), which may set up
- * the private attribute group the first time it's called.
- */
+/* Registration replay can discover or unwind several CPUs at once. */
 static DEFINE_MUTEX(cacheinfo_lock);
 
 /* pointer to array of devices for cpuX/cache/indexY */
@@ -1054,26 +1046,21 @@ static bool cacheinfo_boot_setup __ro_after_init;
 
 static int cacheinfo_cpu_online(unsigned int cpu)
 {
-	int rc;
 	cpumask_t *cpu_map;
+	int rc;
 
-	mutex_lock(&cacheinfo_lock);
-	rc = detect_cache_attributes(cpu);
-	mutex_unlock(&cacheinfo_lock);
+	scoped_guard(mutex, &cacheinfo_lock)
+		rc = detect_cache_attributes(cpu);
 	if (rc)
 		return rc;
-
 	rc = cache_add_dev(cpu);
-
-	mutex_lock(&cacheinfo_lock);
+	guard(mutex)(&cacheinfo_lock);
 	if (rc) {
 		free_cache_attributes(cpu);
-	} else if (!cacheinfo_boot_setup &&
-		   cpu_map_shared_cache(true, cpu, &cpu_map)) {
+	} else if (!cacheinfo_boot_setup && cpu_map_shared_cache(true, cpu, &cpu_map)) {
 		update_per_cpu_data_slice_size(true, cpu, cpu_map);
 		sched_update_llc_bytes(cpu_map);
 	}
-	mutex_unlock(&cacheinfo_lock);
 	return rc;
 }
 
@@ -1102,10 +1089,9 @@ static int __init cacheinfo_sysfs_init(void)
 
 	cpus_read_lock();
 	cacheinfo_boot_setup = true;
-	ret = cpuhp_setup_state_cpuslocked(CPUHP_AP_BASE_CACHEINFO_ONLINE,
-					   "base/cacheinfo:online",
-					   cacheinfo_cpu_online,
-					   cacheinfo_cpu_pre_down);
+	ret = cpuhp_setup_state_parallel_cpuslocked(CPUHP_AP_BASE_CACHEINFO_ONLINE,
+						    "base/cacheinfo:online", cacheinfo_cpu_online,
+						    cacheinfo_cpu_pre_down, 4);
 	cacheinfo_boot_setup = false;
 	if (ret)
 		goto out;

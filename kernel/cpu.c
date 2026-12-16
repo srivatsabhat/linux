@@ -2695,6 +2695,16 @@ int __cpuhp_setup_state(enum cpuhp_state state,
 }
 EXPORT_SYMBOL(__cpuhp_setup_state);
 
+int cpuhp_setup_state_parallel_cpuslocked(enum cpuhp_state state, const char *name,
+					  int (*startup)(unsigned int),
+					  int (*teardown)(unsigned int),
+					  unsigned int max_active)
+{
+	return __cpuhp_setup_state_mode_cpuslocked(state, name, true, startup, teardown,
+					      false,
+					      max_active ?: UINT_MAX);
+}
+
 /**
  * cpuhp_setup_state_parallel - Setup ONLINE hotplug state callbacks and invoke
  *				@startup on the online CPUs in parallel
@@ -2735,16 +2745,13 @@ EXPORT_SYMBOL(__cpuhp_setup_state);
  *   On failure: proper (negative) error code
  */
 int cpuhp_setup_state_parallel(enum cpuhp_state state, const char *name,
-			       int (*startup)(unsigned int cpu),
-			       int (*teardown)(unsigned int cpu),
+			       int (*startup)(unsigned int), int (*teardown)(unsigned int),
 			       unsigned int max_active)
 {
 	int ret;
 
 	cpus_read_lock();
-	ret = __cpuhp_setup_state_mode_cpuslocked(state, name, true, startup,
-						  teardown, false,
-						  max_active ?: UINT_MAX);
+	ret = cpuhp_setup_state_parallel_cpuslocked(state, name, startup, teardown, max_active);
 	cpus_read_unlock();
 	return ret;
 }
