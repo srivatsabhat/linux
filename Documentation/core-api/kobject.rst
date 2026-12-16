@@ -387,7 +387,10 @@ that the uevent sends to userspace.  By default, the name will be the same
 as the kset itself, but this function, if present, can override that name.
 
 The uevent function will be called when the uevent is about to be sent to
-userspace to allow more environment variables to be added to the uevent.
+userspace to allow more environment variables to be added to the uevent.  It
+is not called if nothing can receive the uevent, that is if there is no uevent
+helper and no netlink socket is listening for uevents, so it should do nothing
+but add variables.
 
 One might ask how, exactly, a kobject is added to a kset, given that no
 functions which perform that function have been presented.  The answer is

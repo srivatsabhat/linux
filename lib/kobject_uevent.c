@@ -377,6 +377,30 @@ static int uevent_net_broadcast_tagged(struct sock *usk,
 
 	return ret;
 }
+
+/*
+ * netlink_has_listeners() looks at the group membership of all the uevent
+ * sockets, whatever their network namespace, so a socket on uevent_sock_list
+ * also tells about the sockets that are not on it, which only get the events
+ * tagged for their own network namespace.
+ */
+static bool uevent_net_has_listeners(void)
+{
+	struct uevent_sock *ue_sk;
+
+	guard(mutex)(&uevent_sock_mutex);
+	list_for_each_entry(ue_sk, &uevent_sock_list, list) {
+		if (netlink_has_listeners(ue_sk->sk, 1))
+			return true;
+	}
+
+	return false;
+}
+#else
+static bool uevent_net_has_listeners(void)
+{
+	return false;
+}
 #endif
 
 static int kobject_uevent_net_broadcast(struct kobject *kobj,
@@ -463,6 +487,20 @@ static void zap_modalias_env(struct kobj_uevent_env *env)
 	}
 }
 
+/*
+ * Whether an event sent now would be received by the uevent helper or by a
+ * process listening on a uevent netlink socket.
+ */
+static bool uevent_has_receivers(void)
+{
+#ifdef CONFIG_UEVENT_HELPER
+	if (uevent_helper[0])
+		return true;
+#endif
+
+	return uevent_net_has_listeners();
+}
+
 /**
  * kobject_uevent_env - send an uevent with environmental data
  *
@@ -536,6 +574,21 @@ int kobject_uevent_env(struct kobject *kobj, enum kobject_action action,
 		pr_debug("kobject: '%s' (%p): %s: unset subsystem caused the "
 			 "event to drop!\n", kobject_name(kobj), kobj,
 			 __func__);
+		return 0;
+	}
+
+	/*
+	 * An event that neither the uevent helper nor a netlink listener
+	 * would receive cannot be observed, so do not build it. That is the
+	 * case until userspace starts. Only record what stays visible: the
+	 * "add" that makes the core send "remove" on cleanup, and the use of
+	 * a sequence number. Unlike below, the uevent() callback is not run,
+	 * so one that would have failed no longer drops the sequence number.
+	 */
+	if (!uevent_has_receivers()) {
+		if (action == KOBJ_ADD)
+			kobj->state_add_uevent_sent = 1;
+		atomic64_inc(&uevent_seqnum);
 		return 0;
 	}
 
