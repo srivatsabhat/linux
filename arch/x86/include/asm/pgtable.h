@@ -36,6 +36,17 @@ bool ptdump_walk_pgd_level_checkwx(void);
 void ptdump_walk_user_pgd_level_checkwx(void);
 
 /*
+ * A read-only or non-executable entry is never reported by the W+X check,
+ * whatever the entries above it look like.  Keep this in line with
+ * effective_prot() and note_wx() in arch/x86/mm/dump_pagetables.c.
+ */
+#define ptdump_wx_skippable ptdump_wx_skippable
+static inline bool ptdump_wx_skippable(u64 val)
+{
+	return !(val & _PAGE_RW) || (val & _PAGE_NX);
+}
+
+/*
  * Macros to add or remove encryption attribute
  */
 #define pgprot_encrypted(prot)	__pgprot(cc_mkenc(pgprot_val(prot)))

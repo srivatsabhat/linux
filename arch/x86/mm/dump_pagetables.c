@@ -447,7 +447,8 @@ bool ptdump_walk_pgd_level_core(struct seq_file *m,
 			.effective_prot_pud = effective_prot_pud,
 			.effective_prot_p4d = effective_prot_p4d,
 			.effective_prot_pgd = effective_prot_pgd,
-			.range		= ptdump_ranges
+			.range		= ptdump_ranges,
+			.check_wx	= checkwx
 		},
 		.level = -1,
 		.to_dmesg	= dmesg,
