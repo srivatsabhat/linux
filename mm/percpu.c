@@ -2952,8 +2952,20 @@ static struct pcpu_alloc_info * __init __flatten pcpu_build_alloc_info(
 	return ai;
 }
 
+static void * __init pcpu_memblock_alloc(size_t size, size_t align,
+					 unsigned long goal, int nid, bool zero)
+{
+	if (zero)
+		return memblock_alloc_try_nid(size, align, goal,
+					      MEMBLOCK_ALLOC_ACCESSIBLE, nid);
+
+	return memblock_alloc_try_nid_raw(size, align, goal,
+					  MEMBLOCK_ALLOC_ACCESSIBLE, nid);
+}
+
 static void * __init pcpu_fc_alloc(unsigned int cpu, size_t size, size_t align,
-				   pcpu_fc_cpu_to_node_fn_t cpu_to_nd_fn)
+				   pcpu_fc_cpu_to_node_fn_t cpu_to_nd_fn,
+				   bool zero)
 {
 	const unsigned long goal = __pa(MAX_DMA_ADDRESS);
 #ifdef CONFIG_NUMA
@@ -2964,22 +2976,21 @@ static void * __init pcpu_fc_alloc(unsigned int cpu, size_t size, size_t align,
 		node = cpu_to_nd_fn(cpu);
 
 	if (node == NUMA_NO_NODE || !node_online(node) || !NODE_DATA(node)) {
-		ptr = memblock_alloc_from(size, align, goal);
+		ptr = pcpu_memblock_alloc(size, align, goal, NUMA_NO_NODE,
+					  zero);
 		pr_info("cpu %d has no node %d or node-local memory\n",
 			cpu, node);
 		pr_debug("per cpu data for cpu%d %zu bytes at 0x%llx\n",
 			 cpu, size, (u64)__pa(ptr));
 	} else {
-		ptr = memblock_alloc_try_nid(size, align, goal,
-					     MEMBLOCK_ALLOC_ACCESSIBLE,
-					     node);
+		ptr = pcpu_memblock_alloc(size, align, goal, node, zero);
 
 		pr_debug("per cpu data for cpu%d %zu bytes on node%d at 0x%llx\n",
 			 cpu, size, node, (u64)__pa(ptr));
 	}
 	return ptr;
 #else
-	return memblock_alloc_from(size, align, goal);
+	return pcpu_memblock_alloc(size, align, goal, NUMA_NO_NODE, zero);
 #endif
 }
 
@@ -3058,8 +3069,9 @@ int __init pcpu_embed_first_chunk(size_t reserved_size, size_t dyn_size,
 			cpu = gi->cpu_map[i];
 		BUG_ON(cpu == NR_CPUS);
 
-		/* allocate space for the whole group */
-		ptr = pcpu_fc_alloc(cpu, gi->nr_units * ai->unit_size, atom_size, cpu_to_nd_fn);
+		/* allocate space for the whole group, not zeroed (see below) */
+		ptr = pcpu_fc_alloc(cpu, gi->nr_units * ai->unit_size,
+				    atom_size, cpu_to_nd_fn, false);
 		if (!ptr) {
 			rc = -ENOMEM;
 			goto out_free_areas;
@@ -3101,8 +3113,13 @@ int __init pcpu_embed_first_chunk(size_t reserved_size, size_t dyn_size,
 				pcpu_fc_free(ptr, ai->unit_size);
 				continue;
 			}
-			/* copy and return the unused part */
+			/*
+			 * The group was not zeroed: initialize the used part
+			 * and return the unused part.
+			 */
 			memcpy(ptr, __per_cpu_start, ai->static_size);
+			memset(ptr + ai->static_size, 0,
+			       ai->reserved_size + ai->dyn_size);
 			pcpu_fc_free(ptr + size_sum, ai->unit_size - size_sum);
 		}
 	}
@@ -3238,7 +3255,8 @@ int __init pcpu_page_first_chunk(size_t reserved_size, pcpu_fc_cpu_to_node_fn_t 
 		for (i = 0; i < unit_pages; i++) {
 			void *ptr;
 
-			ptr = pcpu_fc_alloc(cpu, PAGE_SIZE, PAGE_SIZE, cpu_to_nd_fn);
+			ptr = pcpu_fc_alloc(cpu, PAGE_SIZE, PAGE_SIZE,
+					    cpu_to_nd_fn, true);
 			if (!ptr) {
 				pr_warn("failed to allocate %s page for cpu%u\n",
 						psize_str, cpu);
