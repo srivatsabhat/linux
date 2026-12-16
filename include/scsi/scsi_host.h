@@ -692,6 +692,12 @@ struct Scsi_Host {
 	/* True if the host uses host-wide tagspace */
 	unsigned host_tagset:1;
 
+	/*
+	 * Don't select an I/O scheduler by default, e.g. mq-deadline for a
+	 * host with host_tagset. See also BLK_MQ_F_NO_SCHED_BY_DEFAULT.
+	 */
+	unsigned no_sched_by_default:1;
+
 	/* The queuecommand callback may block. See also BLK_MQ_F_BLOCKING. */
 	unsigned queuecommand_may_block:1;
 

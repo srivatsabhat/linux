@@ -2155,6 +2155,8 @@ int scsi_mq_setup_tags(struct Scsi_Host *shost)
 	tag_set->driver_data = shost;
 	if (shost->host_tagset)
 		tag_set->flags |= BLK_MQ_F_TAG_HCTX_SHARED;
+	if (shost->no_sched_by_default)
+		tag_set->flags |= BLK_MQ_F_NO_SCHED_BY_DEFAULT;
 
 	return blk_mq_alloc_tag_set(tag_set);
 }
