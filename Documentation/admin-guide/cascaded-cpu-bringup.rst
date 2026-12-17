@@ -12,10 +12,12 @@ lets online CPUs create the needed boot kthreads, and groups acknowledgements
 for delayed x86 cache setup. It does not skip cache callbacks or change
 ordinary runtime CPU hotplug.
 
-The branch retains the original A--D checkpoints. The fastest measured
-configuration on the reference guest is now the combined CPU-info split,
-direct expedited RCU worker creation and target-created ``ksoftirqd``
-described below. It is not the original checkpoint C or D.
+The branch orders the companion patches first, then local integration
+and cascaded bring-up. For the current full configuration see
+`R3: full stack and contributor comparison`_. Historical checkpoints
+come from the measurement archive, not from stripping options off the
+reordered tree. The results apply to the stated guest, not to ordinary
+runtime hotplug or other machines.
 
 Where to try it
 ---------------
@@ -67,9 +69,10 @@ get a run admitted.
 Build and boot the checkpoints
 ------------------------------
 
-For new A--E builds, use the branch IDs from ``prototype/cascaded-cpu-bring-up``.
-The historical IDs preserve the pre-rebase source references. F, CPU-info
-split and Combined retain their original source IDs for the later experiment.
+The IDs below are in the historical full-source lineage included in the
+separate measured-inputs bundle described below. Use them for the old
+comparisons, not the corresponding local patches in this reordered
+branch: those now also contain the entire companion prefix.
 
 A and B use ordinary bring-up and have the same whole-``smp_init()`` timer;
 the uninstrumented v7.3 base tag does not print that measurement.
@@ -87,13 +90,13 @@ the uninstrumented v7.3 base tag does not print that measurement.
 * E (``1046dacb4bc1``; historical ``e7b59eab2252``): distributed idle
   constructors, reduced preflight, and preparation/binding before permission
   to kick.
-* F (``ffdc872ec0bc``): batched task-structure storage and grouped
+* F (``c25e9b142cb7``): batched task-structure storage and grouped
   publication of per-CPU roles. This is a prerequisite of the tested
   combination, not a standalone timing win over E.
-* CPU-info split (``bcd3c0449e94``): cache identification reads on the
+* CPU-info split (``e6839723f9da``): cache identification reads on the
   eligible AMD AP before the global CPU-info lock, with a live identity
   guard and canonical fallback.
-* Combined (``fb97fc74b526``): contains both the target-local softirq
+* Combined (``948776b1880b``): contains both the target-local softirq
   thread fork and the guarded direct RCU leaf-worker fork. Build this
   one image for all four configurations below.
 
@@ -139,8 +142,8 @@ For D use the C line, replacing only ``cpuhp.boot_creators=8`` with
 Booting C or D with the selectors omitted is a same-image control, not
 the full C or D treatment and not the A or B checkpoint.
 
-Latest measured configuration
------------------------------
+Earlier RCU and target-fork experiment
+--------------------------------------
 
 For the combined kernel, the following is the complete additional option
 line used on the measured guest (not a replacement for its stock boot
@@ -287,3 +290,110 @@ and incoming-kernel-to-``/init`` handoff from 3.808062 to 3.067633 s
 (19.44%). This last comparison uses five and four clean boots from
 separate campaigns on the same VM; it is not a paired comparison or a
 measurement of the outgoing kernel.
+
+R3: full stack and contributor comparison
+-----------------------------------------
+
+Use the tip of this branch for the full optimization set. The earlier CPU-info
+split, direct expedited RCU fork, target-local ``ksoftirqd`` and optional
+package-row batching predate this update. The 25 reported r3 boots used
+source ``c9f01721e347``. This branch carries the same changes plus the
+reviewed RCU pointer accessors in the boot idle-task fork path. It is not
+the identical measured binary. The first 20 patches after v7.3 are the
+companion imports; local v7.3 adaptations and our optimizations follow.
+In particular, the deadline reset/accounting subset and the combined
+cacheinfo registration/refresh path used in r3 include local integration.
+The end of the signed companion prefix alone is not the measured C arm.
+
+The reference was a 640-vCPU AMD EPYC 9965 Hyper-V guest, SMT2, 10 vNUMA
+nodes, v7.3.0 with a common lean configuration. To expand the measured
+configuration using the same toolchain (GCC 15.2)::
+
+    make ARCH=x86 O=out cascaded_640_defconfig
+
+For the full, expanded configuration, see
+:download:`the exact full-arm .config <cascaded-640-r3.config>`. This
+is a byte-for-byte copy from the full-stack image, including its
+``CONFIG_LOCALVERSION="-gcb-nokgdb1-full58r3"``. Its SHA-256 is
+``b0459e7264ffa7929a4c320d61ac4dc19992ba03c3f03d2c64faaf712f3426c7``.
+To use it as a build input instead of the defconfig::
+
+    mkdir -p out
+    cp Documentation/admin-guide/cascaded-640-r3.config out/.config
+    make ARCH=x86 O=out olddefconfig
+
+The other four images differed only in their local-version suffix. The
+common normalized ``.config`` (empty ``CONFIG_LOCALVERSION``) had SHA-256
+``68ae59a920c05f542d7e164df6c82560eba1e5cc99b6df48525be6e8d401657a``.
+Set a distinct local version for each test image before building; do not
+install over a distro or previous experiment kernel. The reference uses
+public Ubuntu certificate/revocation lists and signed modules. Supply your
+normal trust material and toolchain dependencies; no keys are provided.
+Record any config differences. This guest profile is not a recommendation
+for an unrelated bare-metal system.
+
+Keep the guest's normal root, crash reservation and console arguments
+unchanged. For the full arm append exactly the following (one line)::
+
+    cpuhp.ready=prep cpuhp.discovery=both cpuhp.pipeline=1 cpuhp.combined=1 cpuhp.pubflow=1 cpuhp.smp_clock=hv-ref cpuhp.onekick=1 cpuhp.ctrlprep=1 cpuhp.stageflow=0 cpuhp.kthprio=0 idle_inject.on_demand=1 cpuhp.owner_launch=1 cpuhp.boot_creators=auto cpuhp.owner_shared=1 cpuhp.kthread_ahead=1 cpuhp.idle_helpers=1 cpuhp.owner_fast_setup=1 cpuhp.early_prepare=1 cpuhp.bulk_prepare=1 cpuhp.cpuinfo_split=1 cpuhp.rcu_exp_direct=1 cpuhp.target_softirq=1 cpuhp.peer_bulk=1 cpuhp.cache_match=1
+
+Launch order was mixed. The calibration-admission lane and the global,
+stage-local and kick-only primary preferences are available for comparative
+experiments, all off by default. Global/stage priority lost on the reference
+guest; kick-only was not tested in r3. None is needed for these numbers.
+Keep NUMA seeding and per-target tracing off for this comparison.
+
+The full arm recorded 639 successful single kicks and fully online
+secondaries per boot, 639 accepted private CPU-info snapshots without
+fallback, 39 ready direct RCU workers, and 639 target-created softirq
+threads. Of 639 package rows, 637 used the bulk path and two used the
+singleton fallback. The delayed x86 cache check reported
+``matched=640 online=640 path=matched`` on all five full boots. A mismatch
+uses the original rendezvous, not a partially applied fast path. Do not
+disable PAT or omit fallback samples to obtain an apparent win.
+
+The five source arms (independent control trees, not successive checkouts
+of this branch) were A: timed v7.3 (``42b39bb21483``), B: Saurabh's selected
+patches (``5f04c0007e40``), O: other companions (``07bef067bd6c``),
+C: both companion groups (``bab65019b045``), F: full. A/B/O used only
+``cpuhp.smp_clock=hv-ref``; C also used ``cpuhp.cache_match=1``. Removing
+selectors on the full image does not reconstruct these source controls.
+The original order was ABOCF, BOFAC, OFCBA, FCAOB, CABFO. The publication
+bundle contains only the review branch. To import the exact historical
+trees from the separate measured-inputs archive into local refs::
+
+    git fetch /path/to/cascaded-r3-measured-inputs-c9f01721e347.bundle \
+      refs/heads/experiment/v73clock1:refs/r3/controls/base \
+      refs/heads/experiment/attrib57-saurabh57:refs/r3/controls/saurabh \
+      refs/heads/experiment/attrib57-others57:refs/r3/controls/others \
+      refs/heads/experiment/attrib57-companions57:refs/r3/controls/companions \
+      refs/heads/candidate/combined1:refs/r3/controls/full
+
+The bundle requires the upstream v7.3 commit. Save the reference defconfig
+from the canonical branch before checking out the older controls, which
+predate that file. For each control, use a separate build directory, copy
+the saved defconfig to its ``.config`` and run ``make O=out ARCH=x86
+olddefconfig`` with the same build tools, then set the unique release suffix.
+
+Elapsed times in ms, medians of five clean incoming boots per arm:
+
+=========================== ========= ======== ========= ======== =========
+Measurement                         A        B         O        C         F
+=========================== ========= ======== ========= ======== =========
+Secondary printk window      1929.775  820.500  1883.206  775.774    72.641
+Entire smp_init              2034.510  899.028  1994.987  809.991    79.820
+Incoming kernel to /init     5002.145 3474.295  4845.455 3443.468  2714.506
+=========================== ========= ======== ========= ======== =========
+
+For comparison with earlier reports, secondary means the interval between
+the two SMP printk messages. The ``hv-ref`` argument is still required for
+the separate whole-``smp_init()`` timer, which includes the delayed cache
+tail. The first row is not a substitute for that timer. The handoff is not
+an outgoing-kernel or full-kexec measurement.
+
+As differences of arm medians, all companions together (A minus C) saved
+1154.001 ms secondary, 1224.519 ms whole SMP and 1558.677 ms to handoff;
+the cascaded stack (C minus F) saved a further 703.133, 730.170 and
+728.962 ms. The two companion groups interact: a split between them must
+specify the order or average their marginal savings in both orders. These
+are configuration effects, not individual commit measurements.
