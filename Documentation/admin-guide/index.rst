@@ -55,6 +55,7 @@ Booting the kernel
    cascaded-cpu-bringup
    cpuhp-owner-launch
    cpuhp-owner-shared
+   kexec-boot-path
 
 
 Tracking down and identifying problems
