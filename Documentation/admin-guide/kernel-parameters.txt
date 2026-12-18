@@ -8836,6 +8836,13 @@ Kernel parameters
 			disables both lockup detectors. Default is 10
 			seconds.
 
+	workqueue.dedup_hotplug_pod=
+			[SMP] Set to 1 to skip repeated unbound workqueue pool
+			comparisons in a pod during CPU hotplug. Slots on
+			other pools still get checked. No effect on early
+			CPU bring-up before workqueue topology setup.
+			Default: 0.
+
 	workqueue.unbound_cpus=
 			[KNL,SMP] Specify to constrain one or some CPUs
 			to use in unbound workqueues.

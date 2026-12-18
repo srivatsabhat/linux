@@ -449,6 +449,11 @@ module_param_named(power_efficient, wq_power_efficient, bool, 0444);
 static unsigned int wq_cache_shard_size = 8;
 module_param_named(cache_shard_size, wq_cache_shard_size, uint, 0444);
 
+#ifdef CONFIG_SMP
+static bool wq_dedup_hotplug_pod __ro_after_init;
+module_param_named(dedup_hotplug_pod, wq_dedup_hotplug_pod, bool, 0444);
+#endif
+
 static bool wq_online;			/* can kworkers be created yet? */
 static bool wq_topo_initialized __read_mostly = false;
 
@@ -7133,6 +7138,12 @@ static void unbound_wq_update_pod(struct workqueue_struct *wq, int cpu)
 	const struct wq_pod_type *pt = wqattrs_pod_type(wq->attrs);
 	struct worker_pool *match = NULL;
 	int tcpu;
+
+	if (!wq_dedup_hotplug_pod) {
+		for_each_cpu(tcpu, pt->pod_cpus[pt->cpu_pod[cpu]])
+			unbound_wq_update_pwq(wq, tcpu);
+		return;
+	}
 
 	for_each_cpu(tcpu, pt->pod_cpus[pt->cpu_pod[cpu]]) {
 		struct worker_pool *pool = unbound_pwq(wq, tcpu)->pool;
