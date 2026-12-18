@@ -294,13 +294,14 @@ measurement of the outgoing kernel.
 R3: full stack and contributor comparison
 -----------------------------------------
 
-Use the tip of this branch for the full optimization set. The earlier CPU-info
+The published r3 development checkpoint is ``b8786df5bb43``. The earlier CPU-info
 split, direct expedited RCU fork, target-local ``ksoftirqd`` and optional
 package-row batching predate this update. The 25 reported r3 boots used
 source ``c9f01721e347``. This branch carries the same changes plus the
 reviewed RCU pointer accessors in the boot idle-task fork path. It is not
-the identical measured binary. The first 20 patches after v7.3 are the
-companion imports; local v7.3 adaptations and our optimizations follow.
+the identical measured binary. In that checkpoint the first 20 patches
+after v7.3 are companion imports; local adaptations and our optimizations
+follow. Subsequent experiments do not rewrite that reference.
 In particular, the deadline reset/accounting subset and the combined
 cacheinfo registration/refresh path used in r3 include local integration.
 The end of the signed companion prefix alone is not the measured C arm.
@@ -397,3 +398,29 @@ the cascaded stack (C minus F) saved a further 703.133, 730.170 and
 728.962 ms. The two companion groups interact: a split between them must
 specify the order or average their marginal savings in both orders. These
 are configuration effects, not individual commit measurements.
+
+Work-count experiments after r3
+-------------------------------
+
+The r3 table above does not include the following experiments. Leave all
+three parameters unset to retain the r3 policies. Each can be selected
+independently:
+
+* ``cpuhp.group_scattered=1`` groups repeated queries in an ordinary x86
+  scattered-feature walk on the current CPU after option parsing. It
+  does not save the same queries again on a boot AP which already took
+  the grouped discovery path. The verification path remains scalar.
+* ``cpuhp.skip_empty_irq_scan=1`` extends the one-kick empty-scan check
+  to ordinary CPU online. It saves descriptor visits only while the
+  sparse IRQ code can prove that no managed descriptor has been
+  published. A late managed IRQ must still be restored on re-online.
+* ``workqueue.dedup_hotplug_pod=1`` uses Evangelos Petrongonas's
+  matched-pool shortcut for unbound workqueues. Count calls to
+  ``unbound_wq_update_pwq()`` during the same post-topology CPU hotplug
+  cycle with and without the option. Initial SMP bring-up already skips
+  this loop. Different pools and slots needing repair still get checked.
+
+Compare operation counts for the same completed work: same CPUs, feature
+bits, interrupt restoration, and workqueue affinity. A reduction in
+operations is not a measured reduction in whole-boot time. Use separate
+trace-off runs for timing; do not add these counts to the r3 results.
