@@ -3,6 +3,8 @@
  *	cpuid space.
  */
 #include <linux/cpu.h>
+#include <linux/init.h>
+#include <linux/kstrtox.h>
 
 #include <asm/memtype.h>
 #include <asm/apic.h>
@@ -72,7 +74,15 @@ static const struct cpuid_bit cpuid_bits[] = {
 	{ 0, 0, 0, 0, 0 }
 };
 
-void init_scattered_cpuid_features(struct cpuinfo_x86 *c)
+static bool group_scattered __ro_after_init;
+
+static int __init parse_group_scattered(char *arg)
+{
+	return kstrtobool(arg, &group_scattered);
+}
+early_param("cpuhp.group_scattered", parse_group_scattered);
+
+static void read_scattered_scalar(struct cpuinfo_x86 *c)
 {
 	u32 max_level;
 	u32 regs[4];
@@ -95,49 +105,63 @@ void init_scattered_cpuid_features(struct cpuinfo_x86 *c)
 	}
 }
 
-#ifdef HAVE_X86_BOOT_DISCOVERY
-static void boot_scattered_read(struct cpuinfo_x86 *c, struct x86_boot_identity *id)
+static __always_inline void read_scattered_grouped(struct cpuinfo_x86 *c,
+						   struct x86_boot_identity *id)
 {
 	u32 range = U32_MAX, leaf = U32_MAX, subleaf = U32_MAX, max = 0, regs[4] = {};
+	unsigned int equivalent = 0, queries = 0;
 	const struct cpuid_bit *cb;
 
 	/* No register programming or feature publication between these reads. */
 	for (cb = cpuid_bits; cb->feature; cb++) {
 		u32 base = cb->level & 0xffff0000;
 
-		id->equivalent++;
+		equivalent++;
 		if (base != range) {
 			range = base;
 			max = cpuid_eax(base);
-			id->queries++;
+			queries++;
 		}
 		if (max < cb->level || max > (cb->level | 0xffff))
 			continue;
-		id->equivalent++;
+		equivalent++;
 		if (leaf != cb->level || subleaf != cb->sub_leaf) {
 			leaf = cb->level;
 			subleaf = cb->sub_leaf;
 			cpuid_count(leaf, subleaf, &regs[0], &regs[1], &regs[2], &regs[3]);
-			id->queries++;
+			queries++;
 		}
 		if (regs[cb->reg] & BIT(cb->bit))
 			set_cpu_cap(c, cb->feature);
 	}
+	if (id) {
+		id->equivalent += equivalent;
+		id->queries += queries;
+	}
 }
 
+void init_scattered_cpuid_features(struct cpuinfo_x86 *c)
+{
+	if (group_scattered)
+		read_scattered_grouped(c, NULL);
+	else
+		read_scattered_scalar(c);
+}
+
+#ifdef HAVE_X86_BOOT_DISCOVERY
 void x86_boot_scattered(struct cpuinfo_x86 *c, struct x86_boot_identity *id)
 {
 	u32 original[ARRAY_SIZE(c->x86_capability)], grouped[ARRAY_SIZE(original)];
 
 	if (!id->verify) {
-		boot_scattered_read(c, id);
+		read_scattered_grouped(c, id);
 		return;
 	}
 	memcpy(original, c->x86_capability, sizeof(original));
-	boot_scattered_read(c, id);
+	read_scattered_grouped(c, id);
 	memcpy(grouped, c->x86_capability, sizeof(grouped));
 	memcpy(c->x86_capability, original, sizeof(original));
-	init_scattered_cpuid_features(c);
+	read_scattered_scalar(c);
 	id->mismatch |= memcmp(grouped, c->x86_capability, sizeof(grouped)) != 0;
 }
 #endif

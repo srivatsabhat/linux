@@ -1066,6 +1066,14 @@ Kernel parameters
 			CPUID and full topology scans (not a speed mode).
 			Default: ordinary identification and whole-mask scans.
 
+	cpuhp.group_scattered=
+			[X86,EARLY] Set to 1 to reuse CPUID range and register
+			reads within each ordinary scattered-feature table walk
+			after option parsing. No data are shared between CPUs
+			or retained for the next walk. Admitted boot discovery
+			already groups its reads; verification still compares
+			against the scalar walk. Default: 0.
+
 	cpuhp.peer_bulk=	[X86-64,EARLY] With admitted AMD boot discovery maps
 			and an accepted cpuhp.cpuinfo_split=1 one-kick target,
 			batch the new AP's package (core_siblings) row. First
