@@ -1074,6 +1074,13 @@ Kernel parameters
 			already groups its reads; verification still compares
 			against the scalar walk. Default: 0.
 
+	cpuhp.skip_empty_irq_scan=
+			[SMP,EARLY] Allow ordinary CPU online to skip the IRQ
+			descriptor walk if sparse IRQ reservation tracking proves
+			no managed interrupt was published. Once one was seen,
+			or if absence cannot be proved, retain the full walk.
+			Default: 0. Single-kick boot keeps its existing check.
+
 	cpuhp.peer_bulk=	[X86-64,EARLY] With admitted AMD boot discovery maps
 			and an accepted cpuhp.cpuinfo_split=1 one-kick target,
 			batch the new AP's package (core_siblings) row. First

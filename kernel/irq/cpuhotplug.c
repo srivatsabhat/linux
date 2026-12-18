@@ -11,11 +11,21 @@
  */
 #include <linux/interrupt.h>
 #include <linux/cpuhotplug.h>
+#include <linux/init.h>
+#include <linux/kstrtox.h>
 #include <linux/ratelimit.h>
 #include <linux/irq.h>
 #include <linux/sched/isolation.h>
 
 #include "internals.h"
+
+static bool skip_empty_irq_scan __ro_after_init;
+
+static int __init parse_skip_empty_irq_scan(char *arg)
+{
+	return kstrtobool(arg, &skip_empty_irq_scan);
+}
+early_param("cpuhp.skip_empty_irq_scan", parse_skip_empty_irq_scan);
 
 /* For !GENERIC_IRQ_EFFECTIVE_AFF_MASK this looks at general affinity mask */
 static inline bool irq_needs_fixup(struct irq_data *d)
@@ -234,7 +244,8 @@ int irq_affinity_online_cpu(unsigned int cpu)
 	struct irq_desc *desc;
 
 	irq_lock_sparse();
-	if (cpuhp_in_onekick(cpu) && !irq_may_have_managed_irqs())
+	if ((skip_empty_irq_scan || cpuhp_in_onekick(cpu)) &&
+	    !irq_may_have_managed_irqs())
 		goto unlock;
 	for_each_active_irq_desc(desc) {
 		scoped_guard(raw_spinlock_irq, &desc->lock)
